@@ -10,7 +10,7 @@ sound back to the movements. Neural networks learn the movements from real recor
 to real formant bandwidths, and a small enhancer polishes the final spectrum.
 
 ```mermaid
-flowchart LR
+flowchart TB
     T["Text (fr / en)"] --> G2P["Phones<br/>(espeak + the engine's planner)"]
     G2P --> P["Planner<br/>transformer"]
     R["Recording"] --> AE["Voice autoencoder<br/>mel + WavLM"]
