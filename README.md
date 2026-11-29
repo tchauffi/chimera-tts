@@ -9,18 +9,45 @@ movements come from hand-written rules. Here every step of the physics is writte
 sound back to the movements. Neural networks learn the movements from real recordings, the airway's losses are fitted
 to real formant bandwidths, and a small enhancer polishes the final spectrum.
 
-```
-text ─► planner (transformer) ─► articulator + source tracks (100 Hz)
-                                        │
-          articulator dynamics, source dynamics (torch ports of the engine's)
-                                        │
-          GeomNet (articulators ─► airway areas) ─► frequency-domain airway model ─► audio
-                                        │
-          enhancer (mel-domain, conditioned on a voice code) ─► Vocos vocoder ─► speech
+```mermaid
+flowchart LR
+    T["Text (fr / en)"] --> G2P["Phones<br/>(espeak + the engine's planner)"]
+    G2P --> P["Planner<br/>transformer"]
+    R["Recording"] --> AE["Voice autoencoder<br/>mel + WavLM"]
+
+    P -- "articulator + source<br/>tracks, 100 Hz" --> DYN
+    AE -- "realized state<br/>+ voice code z" --> DYN
+
+    subgraph PHYS ["Differentiable physics (torch port of CHIMERA)"]
+        direction LR
+        DYN["Articulator and<br/>source dynamics"] --> GEO["GeomNet<br/>articulators → airway areas"]
+        GEO --> AIR["Airway model<br/>frequency domain, fitted losses"]
+        SRC["Glottal source<br/>body + source knobs"] --> AIR
+        DYN --> SRC
+    end
+
+    AIR -- "physics audio" --> ENH["Enhancer<br/>mel domain, voice code z"]
+    ENH --> VOC["Vocos vocoder"]
+    VOC --> OUT["Speech"]
+    B["Body: male / female / child"] -.-> GEO
+    B -.-> SRC
 ```
 
-Speech-to-speech uses the same physics: a voice autoencoder reads a recording's articulation, source and voice
-(body and source knobs) and the physics re-speaks it.
+Text-to-speech and speech-to-speech share the physics: the planner turns phones into movements; the voice
+autoencoder reads a recording's movements, source and voice, and the physics re-speaks them. Every arrow is
+differentiable, from the sound back to the movements.
+
+How the parts learn from real speech:
+
+```mermaid
+flowchart TB
+    REAL["Real speech<br/>MLS French, LibriTTS-R, EARS, VocalSet"]
+    REAL --> AE["Voice autoencoder<br/>analysis by synthesis: recording → state → physics → audio ≈ recording"]
+    AE -- "realized articulation and source<br/>per frame (targets)" --> PL["TTS planner<br/>phones → tracks, Laplace prior"]
+    AE -- "physics re-synthesis<br/>paired with the real recording" --> EN["Enhancer<br/>physics mel → real mel"]
+    REAL -- "formant bandwidths" --> LOSS["Airway losses<br/>(softer, less metallic)"]
+    ENG["Original CHIMERA engine (Rust)"] -- "areas, transfer functions" --> GN["GeomNet + airway port<br/>(matches Rust to ~1e-11 dB)"]
+```
 
 **Models:** <https://huggingface.co/tchauffi/chimera-tts> (CC BY-NC 4.0, see [Licenses](#licenses)).
 **Write-up:** `docs/diff-chimera.pdf`. **Running notes, numbers and dead ends:** `TODO.md`.
