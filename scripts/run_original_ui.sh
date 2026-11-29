@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Start the original CHIMERA web UI (with the Fit mode) and the torch fit server it talks to.
 #
-# One-time setup (see README): apply patches/*.patch inside third_party/chimera-vocal-synth, build the wasm
+# One-time setup (see README): clone the chimera-tts branch of github.com/tchauffi/chimera-vocal-synth into
+# third_party/chimera-vocal-synth (or apply patches/*.patch to upstream), build the wasm
 # engine (cargo build -p chimera-wasm --release --target wasm32-unknown-unknown, copy the .wasm to
 # src/wasm/chimera.wasm), then `npm install` there.
 set -euo pipefail
