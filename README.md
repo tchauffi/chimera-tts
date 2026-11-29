@@ -49,7 +49,7 @@ flowchart TB
     ENG["Original CHIMERA engine (Rust)"] -- "areas, transfer functions" --> GN["GeomNet + airway port<br/>(matches Rust to ~1e-11 dB)"]
 ```
 
-**Models:** <https://huggingface.co/tchauffi/chimera-tts> (CC BY-NC 4.0, see [Licenses](#licenses)).
+**Listen:** <https://tchauffi.github.io/chimera-tts/>. **Models:** <https://huggingface.co/tchauffi/chimera-tts> (CC BY-NC 4.0, see [Licenses](#licenses)).
 **Write-up:** `docs/diff-chimera.pdf`. **Running notes, numbers and dead ends:** `TODO.md`.
 
 ## What is in here

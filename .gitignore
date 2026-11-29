@@ -17,3 +17,4 @@ data/
 docs/build/
 *.wav
 *.mp4
+/site/
