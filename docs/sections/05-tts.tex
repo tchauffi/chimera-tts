@@ -1,0 +1,196 @@
+% ======================================================================================
+\section{Text-to-speech experiments with the rule-based engine}\label{sec:tts}
+
+Before learning anything, these experiments measure how intelligible and how realistic the existing engine is
+when used as a TTS back end, and which planner settings matter. Nothing here is differentiable: the engine is a
+black box driven through \code{speak}.
+
+\textbf{Pipeline} (Figure~\ref{fig:tts}). Text is phonemised by espeak-ng through \code{phonemizer} (\code{fr-fr} or
+\code{en-us}, stress marks kept; punctuation becomes ``/'' utterance breaks), planned by the CHIMERA planner,
+rendered by the FDTD voice (male body, $f_0$ 110\,Hz by default), resampled to 16\,kHz and transcribed by Whisper
+(\code{faster-whisper}, CPU, int8, beam size 1, language forced). The metric is word error rate (WER) after
+lower-casing and stripping punctuation. Test sentences: English from LibriTTS-R (6--14 words), French from the
+first 10 words of MLS French utterances of 4 male speakers. Comparisons between settings are paired by sentence.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+  \tikzset{w/.style={text width=24mm, minimum height=11mm}}
+  \node[data, w, text width=17mm] (txt) at (0,0) {Text\\ \scriptsize FR or EN};
+  \node[ext, w] (esp) at (3.1,0) {espeak-ng\\ \scriptsize IPA + stress};
+  \node[rust, w, text width=27mm] (pln) at (6.5,0) {CHIMERA planner\\ \scriptsize gestures, prosody\\ + knobs (\texttt{lib.rs})};
+  \node[rust, w] (fd) at (9.9,0) {FDTD voice\\ \scriptsize \texttt{speak}, 48 kHz};
+  \node[ext, w, text width=27mm] (wh) at (13.5,0.8) {Whisper small, base\\ \scriptsize WER (CPU, int8)};
+  \node[ext, w, text width=27mm] (wl) at (13.5,-0.8) {WavLM base+\\ \scriptsize Fréchet, classifier};
+  \node[py, w, text width=24mm] (cma) at (5.4,-2.9) {CMA-ES\\ \scriptsize 26 settings, pop.\ 12,\\ 25 generations};
+  \node[ext, w, text width=29mm] (nll) at (9.9,-2.9) {Whisper small: NLL\\ \scriptsize GPU, fp16, teacher-forced};
+  \draw[flow] (txt) -- (esp);
+  \draw[flow] (esp) -- (pln);
+  \draw[flow] (pln) -- (fd);
+  \draw[flow] (fd.east) -- ++(0.35,0) |- (wh.west);
+  \draw[flow] (fd.east) -- ++(0.35,0) |- (wl.west);
+  \draw[flow] (fd) -- node[lab, left]{24 dev sentences} (nll);
+  \draw[flow] (nll) -- node[lab, below]{NLL\\ + duration\\ penalty} (cma);
+  \draw[flow] (cma.north) -- node[lab, left]{settings} (cma.north |- pln.south);
+  \node[lab, text width=30mm, anchor=north, text=black!70] at (13.5,-1.75) {40 held-out sentences, two Whisper judges};
+\end{tikzpicture}
+\caption{TTS experiment loop. Solid path: one evaluation (text to WER or realism metrics). Bottom loop: the
+black-box probe, where CMA-ES proposes planner settings scored by Whisper's teacher-forced likelihood of the
+reference text on dev sentences; the result is then judged by WER on held-out sentences with two Whisper models.}
+\label{fig:tts}
+\end{figure}
+
+\subsection{Baseline}
+\begin{table}[h]
+\centering\small
+\caption{Baseline WER (Whisper small, 20 sentences per language, \texttt{scripts/tts\_baseline.py}, engine defaults
+through the upstream CLI \code{chimera render speech}). Floor: Whisper on the real recordings of 6 of the sentences.}
+\label{tab:base}
+\begin{tabular}{@{}l r r@{}}
+\toprule
+& Synthetic & Real recordings (floor) \\
+\midrule
+English & 18.3\% (34/186 words) & 2\% \\
+French & 48.3\% & 10\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+English is mostly intelligible; French is not. The rest of this section concentrates on French, with 40 test
+sentences (405 words) and the exporter's \code{speak} binary. Across runs the French baseline varies between
+50.4\% and 52.1\% (204--211 errors).
+
+\subsection{Nasal vowels}
+The engine does nasalise: a vowel with a combining tilde gets a velum gesture opening the port to exactly
+0.3\,cm$^2$ (nasal consonants use 0.45\,cm$^2$). Sweeping the nasal-vowel port (\path{tts_nasal_sweep.py}) gave
+51.4\% at 0.3, 50.6\% at 0.5, 48.6\% at 0.8 and 58.3\% at 1.1\,cm$^2$. The paired changes for 0.5 and 0.8
+($-0.07\pm0.24$ and $-0.28\pm0.30$ errors per sentence) are within one standard error; 1.1 is worse
+($+0.70\pm0.44$). Nasal-vowel port size is not what limits French intelligibility.
+
+\subsection{Single-factor ablations}
+\begin{table}[h]
+\centering\small
+\caption{French ablations (\texttt{scripts/tts\_ablate.py}, 40 sentences, Whisper small). Each block is one run with its
+own baseline. ``rate'' $<1$ slows the whole utterance; duration scales multiply the planner's own segment durations.
+The first block's per-sentence file (\texttt{data/tts\_ablate/results.json}) was truncated by a serialisation error;
+its numbers come from the run's console output.}
+\label{tab:ablate}
+\begin{tabular}{@{}l r l r@{}}
+\toprule
+Setting & WER & Setting & WER \\
+\midrule
+base & 50.4\% & no stress marks & 68.1\% \\
+rate 0.85 (slower) & 47.9\% & no pitch accents & 58.5\% \\
+rate 1.15 (faster) & 58.3\% & drop schwa & 66.9\% \\
+drop length marks & 50.6\% & /\textipa{K}/ $\to$ [\textipa{G}] ; /\textipa{K}/ $\to$ [\textturnr{}] & 61.5\% ; 63.2\% \\
+\midrule
+base (audio 152\,s) & 50.4\% & accent 0.25 / 0.40 (default 0.14) & 52.8\% / 52.3\% \\
+rate 0.85 / 0.75 & 47.4\% / 42.7\% & $f_0$ 130 / 150\,Hz (default 110) & 57.8\% / 53.6\% \\
+rate 0.65 (audio 220\,s) & 40.2\% & & \\
+\midrule
+base & 50.9\% & vowels $\times$1.54 only & 43.2\% \\
+rate 0.55 / 0.45 & 44.2\% / 40.7\% & consonants $\times$1.54 / $\times$2.0 only & 56.3\% / 57.8\% \\
+& & vowels $\times$1.3 + consonants $\times$2.0 & 46.9\% \\
+\midrule
+base & 50.6\% & articulator speed $\times$2 / $\times$3 & 63.5\% / 54.6\% \\
+rate 0.65 & 40.0\% & speed $\times$2 + rate 0.85 & 56.8\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Slowing down helps, up to about rate 0.65 (WER 50\% $\to$ 40\%, at 1.44$\times$ the audio length); slowing only the
+vowels gives most of that gain, slowing consonants hurts. Removing stress marks or schwas from the IPA hurts a lot, so
+the planner uses them. Faster articulators hurt.
+
+\subsection{Real-speech durations}
+Word timings of 639 MLS French utterances were obtained by forced alignment (\path{align_corpus.py}, torchaudio
+\code{MMS\_FA}), and set against the engine's natural duration of the same words (\path{build_durations.py}, using
+\code{speak -{}-list-segments}). Real words are shorter: median ratio real/natural 0.71 (10--90\% range 0.42--1.09,
+20\,095 words). A gradient-boosting regressor predicts the per-word ratio (validation $R^2 = 0.58$ in log); the
+script that trained it is not in the repository, only its output \path{data/duration_model.pkl}.
+
+\begin{table}[h]
+\centering\small
+\caption{Learned durations (\texttt{tts\_stage1.py}, 40 French sentences, phonemised word by word, which raises the
+baseline WER).}
+\label{tab:dur}
+\begin{tabular}{@{}l r r@{}}
+\toprule
+Setting & WER & Paired change (errors/sentence) \\
+\midrule
+natural engine durations & 56.3\% & -- \\
+uniform slowdown, rate 0.65 & 44.2\% & $-1.23\pm0.41$ \\
+learned real word durations (mean $\times$0.65) & 78.3\% & $+2.23\pm0.47$ \\
+learned relative rhythm, rescaled to mean $\times$1.54 & 44.9\% & $-1.15\pm0.38$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+Real-speech timing makes this voice much less intelligible: its articulation needs more time than a real
+speaker's. The learned \emph{relative} rhythm is as good as a uniform slowdown, not better.
+
+\subsection{Black-box probe of the planner settings}
+\path{scripts/tts_probe.py} searches 26 planner settings with CMA-ES ($\sigma_0 = 0.5$, population 12, 25
+generations): rate, vowel and consonant duration scales, pitch accent, $f_0$, nasal-vowel port, and offsets of
+\code{tbX}, \code{tbY}, \code{jaw}, \code{lipAp}, \code{lipProt} for four vowel groups (front rounded
+\textipa{y \o{} \oe}; open \textipa{a A E O}; close \textipa{i e u o}; schwa \textipa{@}). The objective is the mean
+per-token negative log-likelihood of the reference text under Whisper small with teacher forcing
+(\path{gpu_nll.py}, Hugging Face \code{transformers}, fp16 on GPU), on 24 dev sentences. \path{tts_probe_dur.py}
+adds a duration penalty, $\lambda\max(0, \bar r - 1)$ with $\bar r$ the mean audio length relative to the defaults
+and $\lambda = 1$. Both optima were judged on the 40 held-out sentences with Whisper small (the model optimised
+against) and Whisper base (a second judge).
+
+\begin{table}[h]
+\centering\small
+\caption{CMA-ES probe, held-out WER (40 French sentences). Duration relative to the engine defaults.}
+\label{tab:probe}
+\begin{tabular}{@{}l r r r@{}}
+\toprule
+Setting & Whisper small & Whisper base & Duration \\
+\midrule
+engine defaults & 52.1\% & 77.5\% & 1.00$\times$ \\
+rate 0.85 & 47.9\% & 72.8\% & 1.15$\times$ \\
+uniform slowdown, rate 0.65 & 40.0\% & 65.7\% & 1.44$\times$ \\
+unconstrained optimum & 32.8\% & 59.8\% & 2.05$\times$ \\
+duration-constrained optimum & 46.9\% & 64.9\% & 0.99$\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Most of the unconstrained gain is bought with duration. At equal duration the constrained optimum is better than the
+defaults for both judges, more clearly for the second judge ($-1.27\pm0.43$ errors per sentence) than for the
+optimised one ($-0.53\pm0.32$); against Whisper small it is no better than rate 0.85 ($-0.10\pm0.38$). Planner
+settings alone leave French WER far above the 10\% real-speech floor.
+
+\subsection{Data-driven vowel calibration (negative result)}
+\path{extract_vowel_tokens.py} cut one 80\,ms window at the nucleus of 17\,128 vowel tokens of the aligned French
+speech; \path{calibrate_vowels.py} fitted, per vowel, the single posture whose predicted envelope (with the
+correction net) best matches all its tokens (Huber loss, weak prior to the engine's target; nasal vowels with the
+velum free). Applied as target offsets at default timing (\path{eval_vowel_calibration.py}), it made French far less
+intelligible: WER 50.4\% $\to$ 91.9\% (Whisper small) and 77.0\% $\to$ 104.4\% (base); a shape-only variant
+(no root/larynx) gave 89.1\%, half-strength offsets 58.8\% (small) and 74.8\% (base). The fitted back vowels have
+front-like spectra (for example /u/ with F2 near 2.4\,kHz where the engine had about 1\,kHz), and repeated starts
+disagreed by up to 0.6\,cm. A better spectral match per token does not give a more intelligible vowel.
+
+\subsection{Realism}
+\path{realism_metrics.py} embeds 10-word chunks of real MLS speech and of engine renders with WavLM base+ (mean of
+layers 6 and 12, PCA to 64 dimensions) and reports the Fréchet distance to the real set and a logistic-regression
+real-vs-synthetic classifier (trained against the defaults renders; score = mean logit on held-out clips, real
+clips score about $+7.3$).
+
+\begin{table}[h]
+\centering\small
+\caption{Realism of engine settings (lower Fréchet distance and higher classifier score are more real-like).}
+\label{tab:real}
+\begin{tabular}{@{}l r r r@{}}
+\toprule
+Setting & Fréchet distance & Classifier score & AUC vs real \\
+\midrule
+engine defaults & 2.8 & $-7.4$ & 1.000 \\
+duration-constrained optimum & 2.9 & $-6.9$ & 1.000 \\
+uniform slowdown, rate 0.65 & 3.4 & $-6.3$ & 1.000 \\
+unconstrained optimum & 6.6 & $-5.0$ & 1.000 \\
+\bottomrule
+\end{tabular}
+\end{table}
+Every setting is trivially separable from real speech (AUC 1.0). Tuning for intelligibility barely moves realism,
+and the two measures disagree on the unconstrained optimum. There is no real-vs-real reference for the scale of the
+Fréchet distance, so small differences should not be read.

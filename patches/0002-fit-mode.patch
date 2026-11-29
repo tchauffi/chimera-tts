@@ -1,0 +1,283 @@
+diff --git a/src/ui/App.tsx b/src/ui/App.tsx
+index 12f9926..12f799e 100644
+--- a/src/ui/App.tsx
++++ b/src/ui/App.tsx
+@@ -17,6 +17,7 @@ import { BestiaryRight } from "./components/BestiaryPanel.tsx";
+ import { CreatureView } from "./components/CreatureView.tsx";
+ import { BeatboxRight, BeatOverlay, beatInfo, beatSlots } from "./components/BeatboxPanel.tsx";
+ import { SingRight, singInfo, singWords } from "./components/SingPanel.tsx";
++import { FitRight } from "./components/FitPanel.tsx";
+ import type { Mode } from "./store.ts";
+ import type { BodyName } from "../worklet/protocol.ts";
+ import { BodyPad } from "./components/BodyPad.tsx";
+@@ -74,6 +75,7 @@ function TopBar() {
+                 { value: "sing", label: "Sing" },
+                 { value: "bestiary", label: "Bestiary" },
+                 { value: "beatbox", label: "Beatbox" },
++                { value: "fit", label: "Fit" },
+               ]
+         }
+       />
+@@ -222,7 +224,7 @@ function Wall() {
+       <TopBar />
+       <main className={`wall wall-${mode}`}>
+         <LeftScreen />
+-        {mode === "play" ? <PlayRight /> : mode === "speak" ? <SpeakRight /> : mode === "sing" ? <SingRight /> : mode === "beatbox" ? <BeatboxRight /> : <BestiaryRight />}
++        {mode === "play" ? <PlayRight /> : mode === "speak" ? <SpeakRight /> : mode === "sing" ? <SingRight /> : mode === "beatbox" ? <BeatboxRight /> : mode === "fit" ? <FitRight /> : <BestiaryRight />}
+       </main>
+       {inPlugin && <ResizeGrip />}
+     </div>
+diff --git a/src/ui/components/FitPanel.tsx b/src/ui/components/FitPanel.tsx
+new file mode 100644
+index 0000000..50b8070
+--- /dev/null
++++ b/src/ui/components/FitPanel.tsx
+@@ -0,0 +1,129 @@
++import { useEffect, useRef, useState } from "react";
++import { useStore } from "../store.ts";
++import { usePhosphor } from "../usePhosphor.ts";
++import { fitRecording, fitServerUp, toEngine, type FitResult } from "../fitClient.ts";
++import { V, TEXT } from "../colors.ts";
++import { dot, label, LABEL_MIN, seg } from "../render/vector.ts";
++import { ActionBar, PrimaryButton } from "./ActionBar.tsx";
++import { Chip, Screen } from "./Screen.tsx";
++import { SpectrumView } from "./SpectrumView.tsx";
++import { TubeView } from "./TubeView.tsx";
++import { VowelMap } from "./VowelMap.tsx";
++
++/** the fitted vowel's harmonics: the recording's levels (dots) against the model's (line), gain and tilt removed */
++function HarmonicsChart(props: { result: FitResult | null }) {
++  const res = useRef(props.result);
++  res.current = props.result;
++  const ref = usePhosphor(({ ctx, w, h }) => {
++    const left = 40, right = w - 14, top = 22, bot = h - 24;
++    const r = res.current;
++    seg(ctx, left, bot, right, bot, V.blueDim, 1);
++    if (!r) {
++      label(ctx, "FIT A RECORDING TO SEE ITS HARMONICS AGAINST THE MODEL'S", w / 2, h / 2, { size: LABEL_MIN, color: TEXT.quiet, align: "center", ls: 0.1 });
++      return;
++    }
++    const fmax = Math.ceil((r.freqs[r.freqs.length - 1] * 1.04) / 500) * 500;
++    const all = r.measured.concat(r.fitted);
++    const lo = Math.floor(Math.min(...all) / 10) * 10 - 5, hi = Math.ceil(Math.max(...all) / 10) * 10 + 5;
++    const fx = (f: number) => left + (f / fmax) * (right - left);
++    const dy = (d: number) => top + ((hi - d) / (hi - lo)) * (bot - top);
++    for (let f = 500; f <= fmax; f += 500) {
++      seg(ctx, fx(f), top, fx(f), bot, V.frame, 1);
++      label(ctx, f >= 1000 ? `${f / 1000}K` : String(f), fx(f), h - 7, { size: LABEL_MIN, color: TEXT.secondary, align: "center", ls: 0.1 });
++    }
++    for (let d = Math.ceil(lo / 10) * 10; d < hi; d += 10) {
++      seg(ctx, left, dy(d), right, dy(d), V.frame, 1, { dash: [2, 4] });
++      label(ctx, String(d), left - 6, dy(d) + 3, { size: LABEL_MIN, color: TEXT.secondary, align: "right", ls: 0.05 });
++    }
++    for (let i = 1; i < r.freqs.length; i++) seg(ctx, fx(r.freqs[i - 1]), dy(r.fitted[i - 1]), fx(r.freqs[i]), dy(r.fitted[i]), V.blue, 1.6);
++    r.freqs.forEach((f, i) => dot(ctx, fx(f), dy(r.measured[i]), 3, V.amber));
++    label(ctx, "● RECORDING", left + 6, top - 8, { size: LABEL_MIN, color: V.amber, ls: 0.14 });
++    label(ctx, "— MODEL", left + 118, top - 8, { size: LABEL_MIN, color: V.blue, ls: 0.14 });
++    label(ctx, `F0 ${Math.round(r.f0)} HZ   ERROR ${r.rmse.toFixed(1)} DB`, right, top - 8, { size: LABEL_MIN, color: TEXT.primary, align: "right", ls: 0.12 });
++  });
++  return <canvas ref={ref} className="fit-chart" aria-label="Harmonic levels of the recording against the fitted model" />;
++}
++
++/** Fit mode: load a recording, pick a steady vowel, and the torch model fits the articulators (velum too) to it. */
++export function FitRight() {
++  const hold = useStore((s) => s.hold);
++  const toggleBreath = useStore((s) => s.toggleBreath);
++  const setArtic = useStore((s) => s.setArtic);
++  const setSource = useStore((s) => s.setSource);
++  const [file, setFile] = useState<File | null>(null);
++  const [t, setT] = useState("1.00");
++  const [mode, setMode] = useState<"quick" | "refine">("refine");
++  const [busy, setBusy] = useState(false);
++  const [error, setError] = useState<string | null>(null);
++  const [result, setResult] = useState<FitResult | null>(null);
++  const [up, setUp] = useState<boolean | null>(null);
++  useEffect(() => {
++    void fitServerUp().then(setUp);
++  }, []);
++
++  const run = async () => {
++    if (!file || busy) return;
++    setBusy(true);
++    setError(null);
++    try {
++      const r = await fitRecording(file, Number(t), mode);
++      setResult(r);
++      setArtic(toEngine(r.artic), true);
++      setSource({ f0: r.f0 });
++    } catch (e) {
++      setError(e instanceof Error ? e.message : String(e));
++    } finally {
++      setBusy(false);
++    }
++  };
++
++  return (
++    <div className="right right-fit">
++      <ActionBar label="Voice" onSpace={() => void toggleBreath()}>
++        <PrimaryButton label="Hold the vowel" icon="breath" playing={hold} onClick={() => void toggleBreath()} />
++        <Chip on={mode === "refine"} onClick={() => setMode("refine")} title="Encoder proposals, then gradient descent through the model: a few seconds">
++          Refine
++        </Chip>
++        <Chip on={mode === "quick"} onClick={() => setMode("quick")} title="Encoder proposals only: about half a second">
++          Quick
++        </Chip>
++      </ActionBar>
++      <Screen className="s-fit-load" title="Recording" sub="Fitted by the differentiable model">
++        <div className="fit-form">
++          <label className="chip fit-file">
++            {file ? file.name : "Choose audio"}
++            <input type="file" accept="audio/*,video/*" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
++          </label>
++          <label className="fit-time">
++            <span>Time (s)</span>
++            <input type="number" min={0} step={0.05} value={t} onChange={(e) => setT(e.target.value)} />
++          </label>
++          <Chip toggle={false} tone="amber" disabled={!file || busy || up === false} onClick={() => void run()}>
++            {busy ? "Fitting…" : "Fit the vowel at this time"}
++          </Chip>
++        </div>
++        <p className={`fit-status${error || up === false ? " err" : ""}`} role="status">
++          {up === false
++            ? "The fit server isn't running. Start it with: python -m diff_chimera.app --port 8791"
++            : error
++              ? error
++              : result
++                ? `Fitted in ${result.seconds.toFixed(1)} s${result.learned ? "" : " (plain gradient descent: no trained nets found)"}. Formants ${result.formants.slice(0, 3).join(" / ")} Hz. Velum ${result.artic.velum.toFixed(2)} cm².`
++                : "Pick a recording and the time of a steady voiced vowel (the middle of a held sound works best)."}
++        </p>
++      </Screen>
++      <Screen className="s-fit-chart" title="Harmonics" sub="Recording against the model">
++        <HarmonicsChart result={result} />
++      </Screen>
++      <Screen watch className="s-spec" title="Spectrum">
++        <SpectrumView />
++      </Screen>
++      <Screen watch className="s-tube" title="Tube" sub="Glottis to lips">
++        <TubeView />
++      </Screen>
++      <Screen className="s-vowels" title="Vowels" sub="F1 / F2">
++        <VowelMap />
++      </Screen>
++    </div>
++  );
++}
+diff --git a/src/ui/fitClient.ts b/src/ui/fitClient.ts
+new file mode 100644
+index 0000000..431f468
+--- /dev/null
++++ b/src/ui/fitClient.ts
+@@ -0,0 +1,44 @@
++// Client for the torch fit server (diff-chimera: `python -m diff_chimera.app --port 8791`), reached
++// through the dev server's /torch proxy (vite.config.ts). The server fits the articulators, the
++// velum included, to a recorded vowel by gradient descent through a differentiable copy of this
++// engine's airway.
++import { NEUTRAL, type HumanArtic } from "../wasm/engine.ts";
++
++export interface FitResult {
++  t: number;
++  f0: number;
++  /** dB error of the model's harmonic envelope against the recording's (source gain/tilt removed) */
++  rmse: number;
++  tilt: number;
++  artic: Record<string, number>;
++  formants: number[];
++  mode: "quick" | "refine";
++  seconds: number;
++  /** the server used the trained encoder and correction net (otherwise plain gradient descent) */
++  learned: boolean;
++  freqs: number[];
++  measured: number[];
++  fitted: number[];
++}
++
++/** is the fit server answering? */
++export async function fitServerUp(): Promise<boolean> {
++  try {
++    return (await fetch("/torch/api/info")).ok;
++  } catch {
++    return false;
++  }
++}
++
++export async function fitRecording(file: File, t: number, mode: "quick" | "refine"): Promise<FitResult> {
++  const q = new URLSearchParams({ t: String(t), mode, steps: "60" });
++  const r = await fetch(`/torch/api/fit?${q}`, { method: "POST", body: file });
++  const j = await r.json().catch(() => ({ error: `the fit server answered ${r.status}` }));
++  if (!r.ok || j.error) throw new Error(j.error ?? `the fit server answered ${r.status}`);
++  return j as FitResult;
++}
++
++/** the fitted articulators as the engine names them. The fit holds the tongue tip at its neutral spot. */
++export function toEngine(a: Record<string, number>): Partial<HumanArtic> {
++  return { jaw: a.jaw, tbX: a.tb_x, tbY: a.tb_y, lipAp: a.lip_ap, lipProt: a.lip_prot, root: a.root, larynx: a.larynx, velum: a.velum, ttX: NEUTRAL.ttX, ttY: NEUTRAL.ttY, ttCurl: 0 };
++}
+diff --git a/src/ui/store.ts b/src/ui/store.ts
+index 62e55a6..27cecf0 100644
+--- a/src/ui/store.ts
++++ b/src/ui/store.ts
+@@ -11,7 +11,7 @@ import { singNoteOn, singNoteOff, stopSinging } from "./singing.ts";
+ import { stopSpeaking } from "./speech.ts";
+ import { connectMidi, disconnectMidi, type MidiStatus } from "./midi.ts";
+ 
+-export type Mode = "play" | "speak" | "sing" | "bestiary" | "beatbox";
++export type Mode = "play" | "speak" | "sing" | "bestiary" | "beatbox" | "fit";
+ 
+ export interface BeatState {
+   steps: (BeatStep | null)[];
+diff --git a/src/ui/styles.css b/src/ui/styles.css
+index 4a961fb..e6fe45a 100644
+--- a/src/ui/styles.css
++++ b/src/ui/styles.css
+@@ -1266,6 +1266,32 @@ button.primary.large {
+ .s-voice { grid-area: voice; }
+ .s-keys { grid-area: keys; }
+ 
++
++/* ---------- Fit: load a recording, fit the torch model's articulators to a vowel in it */
++.right-fit {
++  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
++  grid-template-rows: auto auto minmax(min-content, 220fr) minmax(min-content, 190fr) minmax(min-content, 190fr);
++  grid-template-areas: "act act" "load load" "chart chart" "spec spec" "tube vowels";
++}
++.s-fit-load { grid-area: load; }
++.s-fit-chart { grid-area: chart; }
++.fit-chart { width: 100%; height: 100%; display: block; }
++.fit-form { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
++.fit-file { position: relative; cursor: pointer; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
++.fit-file input { position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; }
++.fit-time { display: inline-flex; align-items: center; gap: 8px; color: var(--label); font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase; }
++.fit-time input { width: 84px; background: #000; color: var(--ink); border: 1px solid var(--line-strong); padding: 5px 8px; font: inherit; letter-spacing: 0.06em; }
++.fit-time input:focus { outline: none; border-color: var(--blue); box-shadow: var(--glow-blue); }
++.fit-status { margin: 10px 0 0; font-size: 12px; color: var(--label); line-height: 1.5; }
++.fit-status.err { color: var(--red); }
++@media (max-width: 1100px) {
++  .right-fit { grid-template-rows: none; grid-auto-rows: auto; grid-template-areas: "act act" "load load" "chart chart" "spec spec" "tube vowels"; }
++  .right-fit .screen-body { min-height: 190px; }
++}
++@media (max-width: 640px) {
++  .right-fit { grid-template-columns: minmax(0, 1fr); grid-template-areas: "act" "load" "vowels" "chart" "tube" "spec"; }
++}
++
+ /* ---------- the action bar: each tab's one bright button, in the same place at the top of the
+    right column, with the few settings that belong beside it */
+ .action-bar {
+diff --git a/vite.config.ts b/vite.config.ts
+index 46572f3..3ed405e 100644
+--- a/vite.config.ts
++++ b/vite.config.ts
+@@ -5,6 +5,13 @@ export default defineConfig({
+   plugins: [react()],
+   worker: { format: "es" },
+   build: { target: "es2022", sourcemap: true },
+-  server: { host: "127.0.0.1", port: 5317, strictPort: true, allowedHosts: true },
++  server: {
++    host: "127.0.0.1",
++    port: 5317,
++    strictPort: true,
++    allowedHosts: true,
++    // the torch fit server (diff-chimera): `python -m diff_chimera.app --port 8791`
++    proxy: { "/torch": { target: "http://127.0.0.1:8791", changeOrigin: true, rewrite: (p) => p.replace(/^\/torch/, "") } },
++  },
+   preview: { host: "127.0.0.1", port: 5318, strictPort: true, allowedHosts: true },
+ });

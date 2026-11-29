@@ -1,0 +1,97 @@
+% ======================================================================================
+\section{How to reproduce}\label{sec:repro}
+
+All commands run from the repository root unless stated otherwise. Scripts read and write \path{data/} with
+relative paths. The usage lines below are copied from the scripts' docstrings; square brackets are optional
+arguments with defaults.
+
+\textbf{Setup.} Python 3.13 project managed with \code{uv} (\path{pyproject.toml}, \path{uv.lock}); Rust (2024
+edition) for the exporter; a CUDA GPU for the GPU NLL scorer, GeomNet training and the renderer.
+\begin{lstlisting}
+uv sync && source .venv/bin/activate          # creates .venv from uv.lock
+git clone https://github.com/jamesondh/chimera-vocal-synth third_party/chimera-vocal-synth
+cd third_party/chimera-vocal-synth && git apply ../../patches/0001-linear-inputs.patch && cd ../..
+cd exporter && cargo build --release && cd ..   # chimera-export, render_vowel, speak, dump_speech, geom_batch
+./exporter/target/release/chimera-export 300 7 data/ref.json
+pytest tests/                                    # compares with data/ref.json (skipped if missing)
+\end{lstlisting}
+
+\textbf{Fitting and analysis.}
+\begin{lstlisting}
+python scripts/fit_vowel.py                      # self-consistent fit of a torch-rendered |H|
+python scripts/make_targets.py [n] [closed|nasal]   # hidden-posture FDTD targets -> data/targets*.json
+python scripts/fit_harmonics.py [n_targets] [steps] [restarts] [lam_prior] [lam_smooth]
+python scripts/gen_train.py <n> <seed> <out.npz>    # FDTD harmonic data: data/train.npz, data/heldout.npz
+python scripts/train_correction.py [epochs] [hidden]          # -> data/correction.pt
+python scripts/train_encoder.py [n_postures] [epochs]         # -> data/encoder.pt
+python scripts/compare_correction.py [n_targets] [steps] [restarts]
+python scripts/eval_inversion.py [steps] [targets.json] [clean,distorted]
+python scripts/eval_recording_methods.py <wav> <t0> <t1> [n_segments] [steps]
+python scripts/make_results.py <wav> <t0> <t1> [n_segments]  # -> data/results/
+\end{lstlisting}
+
+\textbf{TTS experiments.} \path{tts_baseline.py} uses the upstream CLI (built by the first line below); the
+others use the exporter's \code{speak}. Corpora are expected under \path{data/corpora/} (MLS French dev split and the
+male subset list, LibriTTS-R); their download is not scripted in the repository.
+\begin{lstlisting}
+(cd third_party/chimera-vocal-synth && cargo build -p chimera-cli --release)
+python scripts/tts_baseline.py [n_sentences] [out_dir]
+python scripts/tts_ablate.py [n_sentences]
+python scripts/tts_nasal_sweep.py [n_sentences] [ports comma-separated]
+python scripts/align_corpus.py mls_fr|libritts_en [out.json]
+python scripts/build_durations.py [align.json] [out.json]
+python scripts/tts_stage1.py [n_sentences]        # needs data/duration_model.pkl
+python scripts/tts_probe.py [generations] [popsize] [n_dev]
+python scripts/tts_probe_dur.py [generations] [popsize] [n_dev] [lam] [cap]
+python scripts/extract_vowel_tokens.py [durations.json] [out.json]
+python scripts/calibrate_vowels.py [tokens.json] [out.json]
+python scripts/eval_vowel_calibration.py
+python scripts/realism_metrics.py [n_chunks]
+\end{lstlisting}
+
+\textbf{Renderer and neural planner.}
+\begin{lstlisting}
+python scripts/gen_dataset.py [n_utterances] [out_dir]        # default 8000 -> data/ds
+python scripts/train_geomnet.py [n_speech] [n_uniform] [epochs]   # -> data/geomnet.pt
+python scripts/check_renderer.py [n_utterances]
+python scripts/calibrate_renderer.py 300 300 v4               # teacher forced
+python scripts/calibrate_renderer.py 400 600 v6 full          # full chain + residual correction
+python scripts/prep_planner_data.py                           # -> data/planner_data.pt
+python scripts/train_planner.py [epochs]                      # stage A -> data/planner.pt
+python scripts/prep_stageB.py                                 # -> data/stageB_fr.pt (needs the alignment)
+LR=2e-5 ACC=2 python scripts/train_stageB.py [steps] [tag] [mel=..,asr=..,adv=..,anchor=..,dur=..]
+python scripts/eval_tts.py data/planner.pt data/planner_stageB_<tag>.pt   # -> data/eval_tts/
+\end{lstlisting}
+\code{train\_stageB.py} needs about 9.5\,GB of GPU memory at batch 2 (with gradient checkpointing; set
+\code{PYTORCH\_CUDA\_ALLOC\_CONF=expandable\_segments:True}); \code{LR}, \code{ACC} (gradient accumulation) and
+\code{VAL\_EVERY} are environment variables. It keeps the checkpoint with the best validation Whisper likelihood.
+
+\textbf{Interfaces.}
+\begin{lstlisting}
+python -m diff_chimera.app        # own control page on :8765 (--port N)
+
+# original CHIMERA UI with the Fit mode (one-time setup, then the launcher)
+cd third_party/chimera-vocal-synth
+git apply ../../patches/0001-linear-inputs.patch ../../patches/0002-fit-mode.patch
+cargo build -p chimera-wasm --release --target wasm32-unknown-unknown
+cp target/wasm32-unknown-unknown/release/chimera_wasm.wasm src/wasm/chimera.wasm
+npm install
+cd ../.. && scripts/run_original_ui.sh   # UI :5174, fit server :8791
+\end{lstlisting}
+(If patch 0001 was already applied for the exporter, apply only 0002.) \path{calibrate_renderer.py} writes
+\path{data/renderer_calib_<tag>.pt}. The script that trained \path{data/duration_model.pkl} is not in the repository.
+
+\textbf{This document.} \code{docs/render.sh} builds \path{docs/diff-chimera.pdf} in the TeX Live Docker image
+\code{texlive/texlive:latest-small} (pinned by digest; override with \code{TEXLIVE\_IMAGE}); \code{-{}-png "3 5"}
+also writes page previews to \path{docs/build/}.
+
+\subsection*{Data and licences}
+\begin{itemize}
+  \item CHIMERA: MIT. The upstream clone is not committed; the patches are.
+  \item Multilingual LibriSpeech (MLS) French, CC BY 4.0: dev-split transcripts and the audio of four male
+    speakers (listed at 40 minutes each, about 2.7\,h); 639 utterances were forced-aligned.
+  \item LibriTTS-R, CC BY 4.0 according to its dataset card: a partial download (dev-clean texts, and the audio of
+    four male speakers for the English WER floor).
+  \item The news-video recording of \S\ref{sec:fitting} is used for private analysis only and is not redistributed.
+  \item Everything above lives in the git-ignored \path{data/} directory and is used locally only.
+\end{itemize}

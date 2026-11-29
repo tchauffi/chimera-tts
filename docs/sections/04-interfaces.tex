@@ -1,0 +1,85 @@
+% ======================================================================================
+\section{Interfaces}\label{sec:ui}
+
+Both interfaces are development tools: they make the fitted postures audible and visible, they are not products.
+
+\textbf{Fit server and control page} (\path{src/diff_chimera/app/}). \code{python -m diff\_chimera.app} (option
+\code{-{}-port N}) starts a threaded HTTP server, by default on port 8765, that holds one \code{ChimeraVowel}, the
+encoder and the correction net:
+
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Endpoint & Behaviour \\
+\midrule
+\code{GET /api/info} & slider ranges and frequency grid \\
+\code{POST /api/frame} & body \code{\{artic\}}: tract geometry, area function, $|H(f)|$ and formants from the torch model \\
+\code{POST /api/render} & body \code{\{artic, f0\}}: WAV of the posture from \code{render\_vowel} (Rust FDTD) \\
+\code{POST /api/speak} & English text to speech through \code{speak}. It calls the binary with an older argument
+  convention (output directory, text, body, CMUdict path) that does not match the current \code{speak} usage line
+  (\code{<ipa> <out.f32> [flags]}); probably stale, not tested for this report \\
+\code{POST /api/fit} & body: an audio file; query \code{t} (seconds), \code{mode} (\code{quick} or \code{refine}),
+  \code{steps}. Decodes with \code{ffmpeg} at 16\,kHz, takes the 80\,ms window at $t$, estimates $f_0$
+  (autocorrelation, then refined), fits the 8 articulators. \emph{Quick}: encoder proposals only; \emph{Refine}: up
+  to 100 (default 60) gradient steps from them; without trained nets, gradient descent with restarts. Returns
+  articulators, $f_0$, tilt, RMSE, formants, measured and fitted envelopes. \\
+\bottomrule
+\end{tabularx}
+\medskip
+
+The static page (\path{app/static/index.html}) drives \code{/api/frame} live from sliders (mid-sagittal tract
+coloured by area, area function, $|H(f)|$ with formants) and plays postures through \code{/api/render}.
+
+\textbf{Fit mode in the original CHIMERA UI} (\path{patches/0002-fit-mode.patch}). The patch adds a \emph{Fit} tab
+to the upstream React app (\path{src/ui/components/FitPanel.tsx}, \path{src/ui/fitClient.ts}, small changes to
+\path{App.tsx}, \path{store.ts}, \path{styles.css}) and a Vite proxy that forwards \code{/torch/*} to the fit server
+on 127.0.0.1:8791. The user loads a recording and gives the time of a steady vowel; the fitted articulators are
+written into the UI store, so the original head moves to the posture, and ``Hold the vowel'' plays it through the
+in-browser wasm engine at the recording's $f_0$. The README quotes about 0.5\,s for \emph{Quick} and about 7\,s for
+\emph{Refine}. Because the proxy belongs to the Vite dev server, Fit only works under \code{vite} / \code{npm run dev},
+not from a static build. \path{scripts/run_original_ui.sh} starts both processes (UI on 5174, fit server on 8791,
+overridable with \code{UI\_PORT} and \code{FIT\_PORT}).
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+  \tikzset{w/.style={text width=25mm, minimum height=11mm}}
+  % browser
+  \node[base, w, fill=white] (fit) at (0,0.9) {Fit panel\\ \scriptsize\texttt{FitPanel.tsx}};
+  \node[base, w, fill=white] (store) at (0,-0.9) {UI store, 3-D head\\ \scriptsize\texttt{setArtic(\ldots)}};
+  \node[rust, w] (wasm) at (0,-2.7) {wasm engine\\ \scriptsize AudioWorklet, FDTD};
+  \node[base, w, fill=white] (own) at (0,-4.7) {Own page\\ \scriptsize\texttt{app/static}, :8765};
+  \begin{scope}[on background layer]
+    \node[lane, fit=(fit)(store)(wasm)] (br) {};
+  \end{scope}
+  \node[lanelab, anchor=south west] at (br.north west) {browser: upstream React UI + Fit tab};
+  % vite
+  \node[py, w, text width=22mm] (vite) at (5.9,0.9) {Vite dev server\\ \scriptsize :5174, proxy \texttt{/torch}};
+  % server
+  \node[py, w, text width=30mm] (srv) at (12.0,0.9) {Fit server :8791\\ \scriptsize\texttt{diff\_chimera.app}};
+  \node[ext, w, text width=30mm] (ff) at (12.0,-0.9) {\texttt{ffmpeg} decode\\ \scriptsize 16 kHz, 80 ms window, $f_0$};
+  \node[torch, w, text width=30mm] (tm) at (12.0,-2.7) {Encoder + refinement\\ \scriptsize\texttt{ChimeraVowel} + correction};
+  \node[rust, w, text width=30mm] (rb) at (12.0,-4.7) {\texttt{render\_vowel}, \texttt{speak}\\ \scriptsize exporter binaries};
+  \begin{scope}[on background layer]
+    \node[lane, fit=(srv)(ff)(tm)(rb)] (sv) {};
+  \end{scope}
+  \node[lanelab, anchor=south west] at (sv.north west) {Python process (torch, CPU)};
+  % request / response
+  \draw[flow] ($(fit.east)+(0,0.2)$) -- node[lab, above]{\texttt{POST /torch/api/fit}} ($(vite.west)+(0,0.2)$);
+  \draw[flow] ($(vite.west)+(0,-0.2)$) -- node[lab, below]{JSON: articulators,\\ $f_0$, formants, envelopes} ($(fit.east)+(0,-0.2)$);
+  \draw[flow] ($(vite.east)+(0,0.2)$) -- node[lab, above]{\texttt{POST /api/fit}} ($(srv.west)+(0,0.2)$);
+  \draw[flow] ($(srv.west)+(0,-0.2)$) -- ($(vite.east)+(0,-0.2)$);
+  % inside the server
+  \draw[flow] (srv) -- node[lab, right]{audio, $t$} (ff);
+  \draw[flow] (ff) -- (tm);
+  \draw[flow] (srv.east) -- ++(0.4,0) |- node[lab, pos=0.25, sloped, above]{\texttt{/api/render}} (rb.east);
+  % browser side
+  \draw[flow] (fit) -- (store);
+  \draw[flow] (store) -- node[lab, right]{``Hold the vowel''} (wasm);
+  \draw[flow] (own.east) -- (8.4,-4.7) |- node[lab, pos=0.25, left, text width=17mm, align=right]{\texttt{/api/frame},\\ \texttt{/api/render},\\ \texttt{/api/fit}} ($(srv.west)+(0,-0.45)$);
+\end{tikzpicture}
+\caption{Fit mode in the upstream UI. The browser talks to the Python fit server through the Vite dev server's
+\texttt{/torch} proxy; the server fits the articulators with the torch model and returns them, and the browser's own
+wasm build of CHIMERA plays the fitted posture. The small control page of \S\ref{sec:ui} talks to the same server
+directly, which renders audio with the Rust exporter binaries.}
+\label{fig:ui}
+\end{figure}

@@ -1,0 +1,67 @@
+% Figure for section 6: the differentiable pipeline and the two training loops.
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+  \tikzset{w/.style={text width=26mm, minimum height=11mm, font=\footnotesize},
+           l/.style={text width=20mm, minimum height=11mm, font=\footnotesize}}
+  % row 1: planning and articulation
+  \node[data, w, text width=15mm] (ph) at (0,0) {Phonemes\\ \scriptsize espeak IPA,\\ planned segments};
+  \node[wip, w] (npl) at (3.05,0) {Neural planner\\ \scriptsize transformer\\ + duration head};
+  \node[data, w] (ctl) at (6.4,0) {Control tracks\\ \scriptsize 22 controls, 100 Hz};
+  \node[torch, w] (dyn) at (9.75,0) {Articulator dynamics\\ \scriptsize 2nd order, 750 Hz \ok};
+  \node[wip, w] (geo) at (13.2,0) {GeomNet\\ \scriptsize 17 $\to$ 36 areas,\\ minima, lengths};
+  % row 2
+  \node[wip, w] (src) at (6.4,-2.6) {Glottal source\\ \scriptsize pulse at $f_0$,\\ aspiration};
+  \node[wip, w] (fric) at (9.75,-2.6) {Frication noise\\ \scriptsize constriction,\\ reciprocity};
+  \node[torch, w] (tf) at (13.2,-2.6) {Elements + $H(f)$\\ \scriptsize per 10 ms frame \ok};
+  % row 3
+  \node[rust, w, text width=22mm] (ds) at (0.45,-5.0) {Paired dataset\\ \scriptsize FDTD audio,\\ controls, states};
+  \node[data, w, text width=22mm] (real) at (3.45,-5.0) {Real speech\\ \scriptsize MLS French,\\ word alignment};
+  \node[data, w, text width=19mm] (wav) at (6.4,-5.0) {Waveform\\ \scriptsize 24 kHz};
+  \node[wip, w] (syn) at (9.75,-5.0) {STFT filtering\\ \scriptsize + overlap-add};
+  % row 4: losses
+  \node[py, l] (lcal) at (0.45,-7.5) {Calibration\\ \scriptsize vs FDTD audio};
+  \node[py, l] (lmel) at (3.2,-7.5) {Log-mel\\ \scriptsize vs real speech};
+  \node[py, l] (ldis) at (5.95,-7.5) {Discriminator\\ \scriptsize hinge, on mels};
+  \node[ext, l] (lasr) at (8.7,-7.5) {Whisper\\ \scriptsize transcript NLL};
+  \node[py, l] (ldur) at (11.45,-7.5) {Durations\\ \scriptsize vs word alignment};
+  \node[py, l] (lanc) at (14.2,-7.5) {Anchor\\ \scriptsize to stage A};
+  % flows
+  \draw[flow] (ph) -- (npl);
+  \draw[flow] (npl) -- (ctl);
+  \draw[flow] (ctl) -- (dyn);
+  \draw[flow] (dyn) -- (geo);
+  \draw[flow] (geo) -- node[lab, right]{areas, lengths} (tf);
+  \draw[flow] (ctl) -- node[lab, left]{source controls} (src);
+  \draw[flow] (tf) -- (fric);
+  \draw[flow] ($(geo.south west)+(0.3,0)$) -- ($(fric.north east)+(-0.3,0)$);
+  \draw[flow] ($(src.south east)+(-0.25,0)$) -- node[lab, left, pos=0.4]{flow, noise\ } ($(syn.north west)+(0.3,0)$);
+  \draw[flow] (fric) -- node[lab, right]{noise envelope} (syn);
+  \draw[flow] (tf.south) |- node[lab, pos=0.25, right]{$H(f,t)$} (syn.east);
+  \draw[flow] (syn) -- (wav);
+  % audio bus to the losses
+  \draw[flow] (wav.south) -- ++(0,-0.75) coordinate (bus);
+  \draw[line width=0.7pt] (lcal.north |- bus) -- (ldur.north |- bus);
+  \foreach \n in {lcal, lmel, ldis, lasr, ldur} { \draw[flow] (\n.north |- bus) -- (\n.north); }
+  \draw[flow] (ds.south) -- ($(lcal.north)+(0,0.75)$);
+  \draw[flow] (real.south) -- ($(lmel.north)+(0,0.75)$);
+  % training signals
+  \draw[gflow] (ds.north) |- node[lab, pos=0.75, above]{stage A: distillation} ($(npl.south)+(0,-0.9)$) -- (npl.south);
+  \draw[gflow, draw=red!60!black] (lmel.south) -- ++(0,-0.45) -| node[lab, pos=0.12, below, text=red!60!black]{stage B: gradients through the whole chain} ($(lanc.south)+(0.0,-0.45)$) -- (lanc.south);
+  \draw[gflow, draw=red!60!black] ($(lmel.south)+(0,-0.45)$) -- ++(-4.15,0) |- ($(npl.north)+(0,0.75)$) -- (npl.north);
+  \foreach \n in {ldis, lasr, ldur} { \draw[gflow, draw=red!60!black] (\n.south) -- ++(0,-0.45); }
+  % legend
+  \node[torch, font=\scriptsize, minimum height=5mm, text width=19mm] (k1) at (0.75,-9.55) {verified port \ok};
+  \node[wip, font=\scriptsize, minimum height=5mm, text width=30mm, right=3mm of k1] (k2) {trained or calibrated};
+  \node[ext, font=\scriptsize, minimum height=5mm, text width=19mm, right=3mm of k2] (k3) {pretrained, frozen};
+  \node[py, font=\scriptsize, minimum height=5mm, text width=8mm, right=3mm of k3] (k4) {loss};
+  \node[rust, font=\scriptsize, minimum height=5mm, text width=8mm, right=3mm of k4] (k5) {Rust};
+  \node[data, font=\scriptsize, minimum height=5mm, text width=8mm, right=3mm of k5] (k6) {data};
+\end{tikzpicture}
+\caption{The differentiable pipeline (\texttt{renderer.py}, \texttt{geomnet.py}, \texttt{planner.py}) and its training
+loops. The renderer's constants are calibrated once against the FDTD audio of the paired dataset; the neural planner
+is first distilled from the rule-based planner (stage A), then trained end to end on real speech through the frozen
+renderer (stage B). The articulator dynamics are an exact port; GeomNet, source, frication and synthesis are
+approximations calibrated against the FDTD voice.}
+\label{fig:renderer}
+\end{figure}

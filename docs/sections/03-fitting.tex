@@ -1,0 +1,197 @@
+% ======================================================================================
+\section{Fitting articulators to audio}\label{sec:fitting}
+
+\subsection{Source-filter prediction of harmonic levels}
+A steady voiced segment is reduced to the levels (dB) of its harmonics $h = 1, 2, \dots$ of $f_0$ up to 3.5\,kHz
+(\path{fitting.py::harmonic_levels}: 80\,ms Hann window at 16\,kHz, peak within $\pm3$ bins of each harmonic;
+$f_0$ refined by a $\pm4\%$ search that maximises the mean harmonic level). For FDTD renders,
+\path{harmonics.py::harmonic_db} does the same on the last 0.5\,s at 48\,kHz. The model's prediction is
+\[
+\hat L_h = g + t\,\log_2 h + 20\log_{10}\!\big(|H(h f_0)|\cdot 2\pi h f_0\big),
+\]
+where $2\pi f$ accounts for the output being the derivative of radiated flow, and the source is reduced to a gain
+$g$ and a spectral tilt $t$ (dB per octave). For a given posture, $(g, t)$ minimising the squared error is a
+two-column least-squares problem (\code{lstsq\_gain\_tilt}); it is solved in closed form at every step, so the
+optimiser only sees the articulators and the fit is invariant to recording level and source tilt.
+
+\textbf{Objective} (\code{fitting.objective}). With $u\in[0,1]^8$ the normalised free articulators
+(Table~\ref{tab:artic}) and $r_h$ the residual after profiling out $(g,t)$:
+\[
+J(u) = \underbrace{\tfrac1H\textstyle\sum_h r_h^2}_{\text{data}}
+ + \lambda_p\,\underbrace{\overline{(u-u_\text{neutral})^2}}_{\text{prior}}
+ + \lambda_s\,\underbrace{\overline{\big(\Delta^2\sqrt{A+10^{-3}}\big)^2}}_{\text{area smoothness}},
+\qquad \lambda_p = 10,\ \lambda_s = 5,
+\]
+where $\Delta^2$ is the second difference along the 36 tube sections. \code{fit\_one} runs Adam on logits
+$z$ ($u = \sigma(z)$) from the neutral posture plus random restarts, or from given initial postures, evaluates
+the final objective in hard mode and keeps the best start. An optional learned correction (\S\ref{sec:corr}) adds a
+dB term to $\hat L_h$; an optional channel-EQ model (\code{eq\_k}) adds $k$ smooth cosine shapes in log-frequency,
+fitted by ridge regression together with $(g,t)$.
+
+\subsection{Self-consistent and FDTD tests}
+\path{scripts/fit_vowel.py} fits a target $|H|$ rendered by the torch model itself, so any residual is due to
+optimisation or identifiability. \path{scripts/make_targets.py} renders hidden postures with the FDTD voice
+(\path{data/targets.json}; a nasal variant with the velum open 0.25--0.9\,cm$^2$), and \path{fit_harmonics.py},
+\path{compare_correction.py} and \path{eval_inversion.py} fit them. The inversion is ill-posed (different area
+functions give similar harmonic envelopes), hence the priors and restarts. One target (h10) is anomalous, about
+30\,dB error for every method, and is skipped by \path{eval_inversion.py}; its cause was not established.
+
+\subsection{Learned correction}\label{sec:corr}
+The linear model differs from the FDTD voice (nonlinear glottal flow, source--tract interaction, losses that the
+linearisation does not capture). \code{Correction} (\path{correction.py}) adds a bounded dB term per harmonic:
+an MLP (2 hidden layers of 64, tanh) on the normalised articulators, $f_0$, the harmonic frequency, $\log_2 h$ and
+the local shape of the physical prediction (centred level and its two neighbours). Its output is
+$8\tanh(\cdot/8)$\,dB and its last layer starts at zero, so training starts from the physical model. Gain and tilt
+are still profiled out, so the net only models what an affine-in-$\log_2 h$ source cannot.
+
+Training data (\path{scripts/gen_train.py}): random postures over the fit box (velum closed for 60\% of samples),
+$f_0$ uniform in 95--180\,Hz, rendered 1.2\,s each with \code{render\_vowel}; 7471 of 8000 training and 926 of
+1000 held-out renders were kept (\path{data/train.npz}, \path{data/heldout.npz}).
+
+\begin{table}[h]
+\centering\small
+\caption{Held-out error of the harmonic envelope against the FDTD voice (RMSE after profiling out gain and tilt,
+harmonics $\le$ 3.6\,kHz). The 7-articulator run used 907 held-out postures. Numbers from the training logs.}
+\label{tab:corr}
+\begin{tabular}{@{}l r r@{}}
+\toprule
+& Linear model & With correction \\
+\midrule
+7 articulators (velum closed), all harmonics & 3.71\,dB & 1.54\,dB \\
+\quad below 1\,kHz & 4.78\,dB & 1.25\,dB \\
+\quad 1--2\,kHz & 3.19\,dB & 1.50\,dB \\
+\quad 2--3.6\,kHz & 3.25\,dB & 1.72\,dB \\
+8 articulators (velum free), all harmonics & 3.91\,dB & 2.04\,dB \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+On 13 FDTD targets with hidden postures (\path{compare_correction.py}, 7 articulators, mean including h10),
+fitting with the correction lowered the fitted harmonic RMSE from 6.04 to 3.43\,dB, the formant-frequency error
+from 11.2\% to 5.2\% and the articulator error from 0.37 to 0.30\,cm. The net is trained on the FDTD voice: it
+closes the gap to that voice, not to real speech.
+
+\subsection{Amortised inversion encoder}
+\code{Encoder} (\path{inversion.py}) maps a harmonic spectrum to $K=4$ posture proposals. Its input is the detrended
+level of up to 40 harmonics (affine-in-$\log_2 h$ part removed, so it is invariant to gain and tilt), a mask, the
+harmonic frequencies and $f_0$; the body is a 3-layer GELU MLP of width 384; each head outputs $u\in[0,1]^8$ through
+a sigmoid. It is trained with a relaxed winner-takes-all loss, $(1-\varepsilon)\min_k e_k + \varepsilon\,\overline{e_k}$
+with $\varepsilon = 0.05$, so on an ambiguous spectrum the heads spread over different plausible postures instead of
+averaging them. Training data (\path{scripts/train_encoder.py}): random postures through the physical model plus
+correction (unlimited) and the FDTD renders of \path{data/train.npz}, both with random channel EQ (3 cosine shapes,
+$\sigma = 3$\,dB, on 70\% of samples) and 0.5--3\,dB noise. On held-out FDTD renders the best of the 4 heads is
+0.17\,cm from the true articulators on average, against 0.42\,cm for predicting the training mean.
+
+Each proposal then seeds gradient refinement (60 Adam steps, learning rate 0.03) through the differentiable model with
+the correction. Figure~\ref{fig:fitting} shows the pipeline.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+  \tikzset{w/.style={text width=25mm, minimum height=11mm}}
+  % row 1
+  \node[data, w, text width=18mm] (aud) at (0,0) {Audio\\ \scriptsize recording or\\ FDTD render};
+  \node[torch, w] (harm) at (3.4,0) {Harmonic levels\\ \scriptsize 80 ms Hann, $f_0$ refined,\\ up to 3.5 kHz};
+  \node[torch, w] (enc) at (7.1,0) {Encoder\\ \scriptsize 4 heads, WTA loss,\\ detrended input};
+  \node[data, w] (prop) at (10.8,0) {4 proposals\\ \scriptsize $u_k\in[0,1]^8$};
+  % refinement loop
+  \node[torch, w] (opt) at (10.8,-2.6) {Adam on logits $z$\\ \scriptsize $u=\sigma(z)$, 60 steps};
+  \node[torch, w] (mod) at (7.1,-2.6) {\texttt{ChimeraVowel}\\ \scriptsize soft elements, $|H(hf_0)|$};
+  \node[torch, w] (cor) at (3.4,-2.6) {+ correction net\\ \scriptsize bounded $\pm 8$ dB};
+  \node[torch, w] (pro) at (3.4,-4.8) {Profile gain, tilt\\ \scriptsize closed-form lstsq};
+  \node[torch, w, text width=28mm] (los) at (7.1,-4.8) {Objective $J(u)$\\ \scriptsize residual MSE + neutral\\ prior + area smoothness};
+  % outputs
+  \node[data, w, text width=19mm] (out) at (14.3,-2.6) {Posture\\ \scriptsize 8 articulators};
+  \node[rust, w, text width=19mm] (jud) at (14.3,-4.8) {FDTD render\\ \scriptsize judge};
+  \begin{scope}[on background layer]
+    \node[lane, fit=(opt)(mod)(cor)(pro)(los)] (loop) {};
+  \end{scope}
+  \node[lanelab, anchor=north east] at (loop.south east) {gradient refinement (\texttt{fitting.fit\_one})};
+  % flows
+  \draw[flow] (aud) -- (harm);
+  \draw[flow] (harm) -- (enc);
+  \draw[flow] (enc) -- (prop);
+  \draw[flow] (prop) -- node[lab, right]{initial $u$} (opt);
+  \draw[flow] (opt) -- (mod);
+  \draw[flow] (mod) -- node[lab, above]{dB} (cor);
+  \draw[flow] (cor) -- (pro);
+  \draw[flow] (pro) -- (los);
+  \draw[flow] (los) -| node[lab, pos=0.3, below]{$\nabla_z J$ (autograd)} (opt);
+  \draw[flow] ($(harm.south west)+(0.3,0)$) -- ++(0,-0.75) -| node[lab, pos=0.75, left]{target\\ dB} (1.05,-4.8) -- (pro.west);
+  \draw[flow] (opt) -- node[lab, above]{best} (out);
+  \draw[flow] (out) -- (jud);
+  \draw[gflow] (enc.north) -- ++(0,0.45) -| node[lab, pos=0.25, above]{UI ``Quick'' mode: encoder only} (out.north);
+\end{tikzpicture}
+\caption{Fitting pipeline. The encoder proposes postures from the detrended harmonic levels; each seeds gradient
+descent through the exact differentiable model (soft elements) plus the learned correction, with source gain and
+tilt solved in closed form at every step. The best start is rendered by the Rust FDTD voice to judge it
+independently of the fitting model.}
+\label{fig:fitting}
+\end{figure}
+
+\begin{table}[h]
+\centering\small
+\caption{Fit methods on 12 synthetic FDTD targets (7 articulators, h10 excluded; \texttt{data/eval\_inversion.json}).
+``Distorted'': random Gaussian-bump coloration of $\pm4$\,dB plus 1.5\,dB noise, a different family from the cosine
+shapes of the EQ model. Articulator error in cm, formant-frequency error in \%, harmonic RMSE in dB.}
+\label{tab:inv}
+\begin{tabular}{@{}l rrr rrr r@{}}
+\toprule
+& \multicolumn{3}{c}{Clean} & \multicolumn{3}{c}{Distorted} & \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+Method & artic. & formant & RMSE & artic. & formant & RMSE & s/target \\
+\midrule
+A\quad gradient from neutral + restarts & 0.279 & 1.13 & 1.17 & 0.278 & 1.39 & 1.95 & 26 \\
+B\quad gradient + EQ & 0.325 & 6.40 & 1.86 & 0.287 & 6.80 & 2.35 & 24 \\
+D\quad encoder only (best-fitting head) & 0.257 & 1.25 & 1.41 & 0.254 & 1.40 & 2.04 & 0.1 \\
+C\quad encoder + refine + EQ & 0.221 & 0.94 & 1.07 & 0.258 & 1.15 & 1.71 & 15 \\
+E\quad encoder + refine & 0.219 & 0.94 & 1.09 & 0.266 & 1.35 & 1.85 & 15 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Encoder-initialised refinement (C, E) recovers articulators best on clean targets and takes 15\,s per target
+against 26\,s for gradient descent with restarts. The channel-EQ model gives no consistent benefit: it hurts plain gradient descent
+(B vs A) and is within noise of E when combined with the encoder.
+
+\subsection{A real recording}
+A public news-video recording (one male French speaker; used for private analysis only, not redistributed) was
+analysed with \path{scripts/eval_recording_methods.py}: 8 steady voiced stretches picked automatically between 0.2
+and 16\,s (not hand-labelled, not all of them vowels) were fitted by each method, and every fitted posture was
+rendered by the FDTD voice and compared with the recording's harmonics, with gain and tilt removed (``affine'') and
+also allowing 3 smooth EQ shapes (the recording channel is unknown). This judge does not depend on the fitting model.
+
+\begin{table}[h]
+\centering\small
+\caption{Real recording: FDTD render of the fitted posture vs the recording, mean over 8 segments (dB, harmonics
+$<3.5$\,kHz). Left: 7 articulators, velum closed (\texttt{data/rec\_methods\_7param.json}); right: velum as 8th
+articulator (\texttt{data/rec\_methods.json}). ``At limit'': fitted values within 2\% of a range end.}
+\label{tab:rec}
+\begin{tabular}{@{}l rrr rrr@{}}
+\toprule
+& \multicolumn{3}{c}{7 articulators} & \multicolumn{3}{c}{8 articulators (velum free)} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+Method & affine & 3 EQ & at limit & affine & 3 EQ & at limit \\
+\midrule
+A\quad gradient from neutral + restarts & 5.80 & 5.10 & 3 & \textbf{4.92} & 4.36 & 3 \\
+D\quad encoder only & 5.72 & 4.90 & 0 & 6.38 & 5.38 & 0 \\
+C\quad encoder + refine + EQ & 5.42 & 4.54 & 2 & 5.35 & \textbf{4.33} & 0 \\
+E\quad encoder + refine & \textbf{5.28} & 4.55 & 2 & 5.15 & 4.43 & 1 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Observations.}
+\begin{itemize}
+  \item With 7 articulators the best method (E) reaches 5.3\,dB, against about 1.1--1.9\,dB on synthetic targets:
+    the dominant error on real speech is model mismatch, not optimisation.
+  \item Freeing the velum improved the two worst segments (t = 0.35\,s: 8.3 $\to$ 7.4\,dB; t = 3.86\,s: 7.3 $\to$
+    6.6\,dB with E), and both chose an open velum. With the velum free, plain gradient descent becomes the best method
+    (4.92\,dB) while encoder-only gets worse, unlike the synthetic tests. Differences of a few tenths of a dB over
+    8 segments are within noise.
+  \item Word timestamps from Whisper placed most open-velum segments on French nasal sounds (an ad hoc check; no
+    script for it is in the repository). This is suggestive, not proof: there is no articulatory ground truth for
+    the recording.
+  \item Jaw, tongue root and lip protrusion are poorly determined (also on synthetic targets). The resynthesis is a
+    steady vowel per segment, with no consonants, timing or prosody: it is not a voice clone.
+\end{itemize}

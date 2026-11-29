@@ -1,0 +1,220 @@
+% ======================================================================================
+\section{Differentiable renderer and neural planner}\label{sec:renderer}
+
+The experiments of \S\ref{sec:tts} show that planner settings tuned through a black box move French WER only a
+little at equal duration, and that realism does not move at all. This section makes the whole path from control
+tracks to audio differentiable in torch, calibrates it against the FDTD voice, and trains a neural planner through
+it: first by distilling the rule-based planner (stage A), then end to end on real French speech with losses for
+content, realism and duration (stage B, Figure~\ref{fig:renderer}).
+
+\input{sections/06-figure}
+
+\subsection{Paired dataset}
+\path{scripts/gen_dataset.py} plans and renders utterances with \code{dump\_speech} and stores, per 10\,ms frame,
+185 columns: the voice clock; the commanded blend of the 22 controls (17 articulators and 5 source channels:
+abduction, closure, breath, $f_0$, vibrato) as value, weight and speed; the realized articulators and their
+effective targets; glottis and breath state ($f_0$, abduction, closure, effort, vibrato depth, gate, pressure); the
+36 tube areas and minima, the tube lengths, velum port and two landmarks. Audio is stored at 24\,kHz in float16.
+
+\begin{table}[h]
+\centering\small
+\caption{Paired dataset in \texttt{data/ds} (counted from the shards when this report was written).}
+\label{tab:ds}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Texts & French: 6--16-word chunks of MLS French transcripts (6789 utterances); English: LibriTTS-R sentences of 4--24 words
+(1211, the whole pool available locally, short of the intended 30\%). Evaluation sentences of \S\ref{sec:tts} excluded. \\
+Settings & 15\% engine defaults (1183), 45\% random planner settings from the probe's 26-dimensional space (3543),
+40\% random settings plus seeded jitter on segment durations and articulator targets, $\sigma = 0.15$ (3274). \\
+Size & 8000 utterances, 3.48 million frames, 9.7\,h of audio, 4.0\,GB in 200 shards. \\
+Splits & by text hash: train 7549, validation 233, test 218. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Renderer stages}
+\begin{enumerate}
+  \item \textbf{Articulator dynamics} (\code{ArticDynamics}). A port of \path{control/articulators.rs}: the gesture blend
+    with the 0.05 base-posture weight, the bounded rule for the velum, the free tongue tip following jaw and tongue
+    body, and the critically damped second-order response at 750\,Hz. Because the semi-implicit Euler step is linear,
+    it runs as a per-articulator FIR convolution of its impulse response (600 taps). Gesture speed multipliers are
+    not modelled.
+  \item \textbf{Source dynamics} (\code{SourceDynamics}). A port of the source part of \path{HumanVoice::control}:
+    abduction and closure from the blend, the breath gate (fast attack, slower release), effort from the applied
+    pressure, and the glide of $f_0$ toward its target, at 100\,Hz with exact first-order discretisation.
+  \item \textbf{Geometry} (\code{GeomNet}, \path{geomnet.py}). A 4-layer SiLU MLP of width 512 from the 17 articulators
+    to the 36 section areas, their minima and the two tube lengths, distilled from exact geometry dumped in bulk by
+    \code{geom\_batch} (realized speech frames, perturbed frames and uniform samples). Areas are predicted as
+    $\sqrt{A}$ through a ReLU so that closures ($A = 0$) are exactly representable; minima are capped by the areas;
+    the velum port stays analytic. \path{train_geomnet.py} reports area errors, closure recall and the resulting
+    $|H|$ error in dB on held-out speech frames (Table~\ref{tab:rval}). The renderer can also take the engine's own
+    areas (teacher forcing).
+  \item \textbf{Acoustics}. Elements and complex transfer per frame, from \S\ref{sec:core} (soft elements, float32,
+    on the STFT bin grid).
+  \item \textbf{Glottal source}. The engine's parametric glottal-area pulse (raised-cosine opening, soft/sharp
+    closing, open quotient from effort, static abduction and closure, voicing gate on transglottal pressure and
+    abduction), turned into flow with a quasi-static Bernoulli law, synthesised at 48\,kHz and decimated to 24\,kHz;
+    aspiration noise scales with the flow. A series Bernoulli split of the lung pressure between glottis and the
+    narrowest constriction takes pressure away from the glottis during oral closures.
+  \item \textbf{Frication}. Noise at the narrowest constriction (soft minimum over the section minima), injected two
+    sections downstream, with strength $\propto U^p / A_c^q$. Its transfer to the radiated flow uses reciprocity: one
+    solve rooted at each radiator (unit flow injected at the lips, then at the nostrils, \code{return\_nodes}) gives
+    the transfer from a source at \emph{any} node, so the source location costs nothing extra.
+  \item \textbf{Synthesis}. STFT of source and noise ($n_\text{fft} = 1024$, hop 240 = 10\,ms at 24\,kHz), multiplied
+    per frame by $H$ and by $j\omega$ (the engine outputs the derivative of radiated flow), inverse STFT with
+    overlap-add. \code{Pipeline} chains all stages: commanded controls $\to$ audio.
+  \item \textbf{Residual correction}. A small MLP (22 inputs: the 17 normalised articulators and the source state: lung pressure, $f_0$, abduction, effort and the narrowest area; two hidden
+    layers of 64) predicts a per-frame gain of $\pm 12$\,dB in 16 bands, separately for the voiced and the noise
+    paths. It is initialised at zero and learned only in the last calibration round.
+\end{enumerate}
+
+\subsection{Calibration and validation}
+\path{scripts/calibrate_renderer.py} fits the renderer's constants (output gain, flow scale, aspiration and
+frication levels and exponents, 8-band spectral shapes of source, aspiration and frication, oral pressure lag) with
+a log-mel L1 plus multi-resolution log-STFT loss against the FDTD audio of the paired dataset. Rounds 1--4 use
+teacher forcing (the engine's own areas and source state); rounds 5--6 run the full chain from the commanded
+tracks (\code{Pipeline}, GeomNet frozen), which is the path the planner drives. Round 6 adds the residual
+correction. \path{scripts/check_renderer.py} compares the dynamics with the engine's realized articulators and the
+rendered audio with the FDTD audio. Table~\ref{tab:rval} collects the numbers.
+
+\begin{table}[h]
+\centering\small
+\caption{Validation of the differentiable chain. GeomNet: 4000 open held-out speech postures (areas, lengths) and
+the $|H|$ error they cause, 60--5000\,Hz. Renderer: held-out log-mel L1 against the FDTD audio of 24 validation
+utterances, before and after each calibration round (console output of \texttt{train\_geomnet.py} and
+\texttt{calibrate\_renderer.py}). End-to-end intelligibility is in Table~\ref{tab:e2e}.}
+\label{tab:rval}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Stage & Result \\
+\midrule
+GeomNet areas & MAE 0.031\,cm$^2$, 99th percentile 0.28\,cm$^2$; 84\% of true closures predicted below 0.01\,cm$^2$ \\
+GeomNet lengths & MAE 0.009\,cm (pharynx), 0.010\,cm (oral tube) \\
+GeomNet $\to$ $|H|$ & mean 0.26\,dB; median per posture 0.14\,dB; 95th percentile per posture 0.81\,dB \\
+Renderer, teacher forced & rounds 1--4: 1.43 $\to$ 0.92, 1.09 $\to$ 0.87, 1.11 $\to$ 0.92, 1.05 $\to$ 0.87
+(changes of source and noise models between rounds) \\
+Full chain, from commands & round 5: 0.95 $\to$ 0.94; round 6 (with residual correction, 400 utterances, 600
+steps): 0.94 $\to$ \textbf{0.73} (\path{data/renderer_calib_v6.pt}, used below) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Neural planner, stage A: distillation}
+\code{Planner} (\path{planner.py}) is a transformer over the planned segments. Each segment is embedded from its IPA
+symbol (vocabulary of 52, including a pause token), its kind (vowel, stop, fricative, \ldots), stress, nasality,
+word-final and language flags, plus the 26 planner settings of the probe. A 4-layer encoder ($d = 256$) feeds a
+duration head (log duration per segment). A 4-layer frame decoder attends from 100\,Hz frame queries to the
+segments, using a soft (sigmoid) assignment of frames to segments given the durations, so the tracks stay
+differentiable with respect to timing. It outputs the value and weight of the 22 commanded controls, which then go
+through \code{ArticDynamics} and \code{SourceDynamics}.
+
+\path{scripts/prep_planner_data.py} turns the paired dataset into 4726 utterances (engine defaults and random
+settings; jittered renders are left out, since the jitter cannot be predicted) with their segments and 100\,Hz
+targets. \path{scripts/train_planner.py} trains with teacher-forced durations on: log durations, the effective
+articulator targets (the blend the engine computes from value and weight), the realized articulators through the
+dynamics, and the glottis state (gate, $\log f_0$, abduction, closure) through the source dynamics. On validation,
+with its own predicted durations, it reproduces the rule-based planner to 3.2\,ms per segment duration, 0.03\,cm on
+the realized articulators (0.07\,cm when the predicted durations accumulate), 0.004 on the breath gate and 0.4\% on
+$f_0$ (\path{data/planner.pt}).
+
+\subsection{Neural planner, stage B: end to end on real speech \inprog}\label{sec:stageB}
+\path{scripts/prep_stageB.py} cuts the MLS French male subset (\S\ref{sec:tts}) into 3001 crops of 6--8 words
+(test sentences excluded; 5\% of utterances held out for validation), each with the rule-based planner's segments,
+pause segments where the speaker paused for more than 60\,ms, and the real word timings from the forced alignment.
+\path{scripts/train_stageB.py} starts from the stage-A planner and trains it through the frozen, calibrated
+renderer. The planner's segment durations are rescaled so that every word lasts exactly as long as in the recording,
+so the generated and real audio line up word by word; the duration head still learns the real word durations. The
+losses (Figure~\ref{fig:renderer}) are:
+\begin{itemize}
+  \item \textbf{mel}: log-mel L1 against the real recording at 16\,kHz;
+  \item \textbf{asr}: Whisper-small teacher-forced negative log-likelihood of the transcript. Whisper's log-mel
+    front end is re-implemented in torch so the gradient reaches the waveform; the model runs in fp16 and is frozen;
+  \item \textbf{adv}: hinge loss from a small spectrally normalised CNN discriminator on log-mels, trained alongside
+    against the real crops;
+  \item \textbf{anchor}: L1 to the frozen stage-A planner's effective articulator targets and weights, and to its
+    realised source state (breath gate, $\log f_0$, abduction, closure);
+  \item \textbf{dur}: L1 between predicted and real log word durations.
+\end{itemize}
+One training step renders two crops of about 3\,s; the renderer is wrapped in gradient checkpointing (its random
+noise is replayed in the backward pass), which keeps memory at about 9.5\,GB.
+
+\paragraph{Failure mode: the planner learned to be silent.} The first two runs (v1: weights mel 1, asr 0.3, adv 0.1,
+anchor 0.5; v2: mel 0.5, asr 1, anchor 1; learning rate $10^{-4}$) reached a low spectral loss and a worse Whisper
+likelihood. Their output was about 65\,dB (v1) and 140\,dB (v2) quieter than stage A: the planner had removed the breath gesture
+(weight $\to 0$) and the voice never switched on. Two flaws combined. (i) The first mel loss subtracted each
+spectrogram's mean log level, with a fixed floor of $10^{-5}$. Synthetic gaps between words are digital silence, far
+below the recording's background noise, so the synthetic output paid heavily for its dynamic range. A silent output
+(a constant spectrogram) scored 1.70 there, against 3.23 for stage A. (ii) The anchor covered only the 17
+articulators, so nothing held breath, $f_0$ or voicing near stage A. Once the gate is closed, no gradient reaches
+the source any more, and the collapse cannot be undone. The fix is a mel loss on RMS-normalised signals with a shared
+floor 50\,dB below the recording's peak, which ranks silence clearly worst (stage A 0.85, silence 1.60), plus the
+source-state anchor. Validation now also logs the output level.
+
+\paragraph{Learning rate.} With these fixes and the learning rate still at $10^{-4}$ (v3), the voice stays on but
+validation Whisper NLL rises from 2.21 to 3.73 within 250 steps. A diagnostic run with the Whisper and anchor losses
+only, learning rate $2\times10^{-5}$ and two-step gradient accumulation (\code{diagA}), improves it steadily:
+2.20, 1.93, 1.76, 1.75, 1.67 at steps 0, 50, 100, 150, 200, with the spectral distance unchanged (0.89) and the
+planner close to stage A (anchor 0.16). The full run (\code{v4}, then \code{v5}: learning rate $2\times10^{-5}$, two-step accumulation, weights mel 0.3,
+asr 1, adv 0.05, anchor 1, dur 0.5) produced non-finite parameters between steps 250 and 300 (a non-finite gradient
+from the renderer's backward pass went through the clipping). The script now skips any micro-batch with a
+non-finite loss and any update with a non-finite gradient norm; \code{v5} restarts from \code{v4}'s step-200
+checkpoint and runs 1000 more steps with one skipped micro-batch. Its validation Whisper NLL falls from 1.59 to 1.08
+and was still falling at the end; the output level rises from 0.05 to about 0.09 RMS.
+
+Each validation also renders audio snapshots (\path{scripts/stageB_samples.py}): four fixed sentences with the
+planner's own timing, and two validation crops with the real word timing next to their recordings, into
+\path{data/stageB_samples/<tag>/} with an \path{index.html} to compare checkpoints by ear.
+
+\subsection{End-to-end evaluation}
+\path{scripts/eval_tts.py} renders the 40 held-out French sentences of \S\ref{sec:tts} (plus three extra
+sentences, not scored) under each condition, with three noise seeds for the torch conditions (the renderer's
+aspiration and frication noise is random). The neural planners use their own predicted durations. Whisper-small is
+also the stage-B training loss, so its WER is optimistic for stage B; Whisper-base is the independent judge. Realism
+uses the WavLM metrics of \S\ref{sec:tts}: the logistic classifier's score (real speech about $+7$, engine renders
+about $-7$) and the Fréchet distance to real speech in a 16-dimensional PCA space. Audio is in
+\path{data/eval_tts/<condition>/}.
+
+\begin{table}[h]
+\centering\small
+\caption{End to end, 40 held-out French sentences (\texttt{data/eval\_tts/results.json}). Torch conditions:
+mean $\pm$ standard deviation over 3 noise seeds. Lower WER and Fréchet distance are better; a higher classifier
+score is more real-like.}
+\label{tab:e2e}
+\begin{tabular}{@{}l r r r r r@{}}
+\toprule
+Condition & WER small & WER base & Realism score & Fréchet-16 & Duration \\
+\midrule
+Rule planner + FDTD engine & 55.1 & 76.5 & -8.55 & 2.66 & 3.75\,s \\
+Rule tracks + torch renderer & 53.9 $\pm$ 2.4 & 69.2 $\pm$ 1.8 & -7.05 $\pm$ 0.01 & 2.46 $\pm$ 0.01 & 3.76\,s \\
+\midrule
+Stage A planner & 64.9 $\pm$ 1.8 & 77.0 $\pm$ 0.8 & -3.30 $\pm$ 0.04 & 2.06 $\pm$ 0.01 & 3.43\,s \\
+Stage B, Whisper + anchor only (\code{diagA}) & 45.0 $\pm$ 1.7 & 60.1 $\pm$ 1.0 & -2.24 $\pm$ 0.03 & 1.82 $\pm$ 0.00 & 3.45\,s \\
+Stage B, all losses (\code{v5}) & 24.4 $\pm$ 1.2 & 38.6 $\pm$ 0.4 & -2.05 $\pm$ 0.01 & 1.88 $\pm$ 0.00 & 2.99\,s \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+End-to-end training through the physics brings large gains in intelligibility. The independent judge's WER goes from
+77\% (stage A, same as the FDTD engine) to 60\% after 200 steps with the Whisper loss alone, and to 39\% after 1200
+steps with all losses. The training judge, Whisper-small, falls from 65\% to 24\%; its real-speech floor on these
+sentences is about 10\% (\S\ref{sec:tts}). Transcripts show the change: ``pas de charbon qui s'épuise puisque
+l'électricité est son agent'' is recognised word for word by Whisper-base from \code{v5}, while the engine's render
+gives ``pas de charmant qui s'épuis-puis-puis-puis-puis que l'électroité s'en a ja''. Utterances also get 13\%
+shorter, since the duration head learns the real speakers' word durations, and the gain comes despite the faster
+rate. Realism improves less. The classifier score moves from $-8.6$ (engine) and $-3.3$ (stage A) to about $-2$,
+still on the synthetic side, and the Fréchet distance barely moves between the two stage-B models. The torch renderer
+alone already beats the FDTD engine on these metrics: with the same rule-based tracks it scores 69\% WER (base)
+against 77\%.
+
+Caveats: both judges are Whisper models, and Whisper-small is also the training loss; the gains may partly reflect
+Whisper-specific cues. The 40 test sentences come from the same four MLS speakers as the training crops (held-out
+utterances), so this is not a test on unseen speakers. Stage B covers French only.
+
+\subsection{Next steps}
+\begin{enumerate}
+  \item Judges from another model family (e.g. a wav2vec 2.0 or MMS French ASR), and listening tests.
+  \item English stage B (LibriTTS-R), and a speaker-dependent $f_0$ base instead of the fixed 110\,Hz.
+  \item Speech to speech: an encoder from audio to the realized articulator and source state, trained on the paired
+    FDTD dataset and fine-tuned on real speech through the same renderer (\path{s2s.py}, \path{train_s2s.py},
+    \path{train_s2s_real.py}; in progress). Its control tracks for real speech could then supervise the planner directly.
+\end{enumerate}

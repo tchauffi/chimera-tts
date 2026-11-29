@@ -1,0 +1,130 @@
+% diff-chimera: proposed architecture, one conditional VAE with the differentiable physics as decoder.
+% The voice encoder is the posterior over the physical state, the planner its text-conditioned prior, and a style VAE
+% shares one voice latent z with the planner, the encoder, the voice map (body + source) and the enhancer.
+% Build: docs/figures/render_architecture.sh architecture_cvae  ->  architecture_cvae.pdf / .png
+\documentclass{article}
+\usepackage{tikz}
+\pagestyle{empty}
+\newsavebox\figbox
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usetikzlibrary{positioning,arrows.meta,fit,calc,backgrounds}
+
+\definecolor{torchc}{HTML}{FCE6D2}\definecolor{torchd}{HTML}{C45A12}
+\definecolor{rustc}{HTML}{DDE7F3}\definecolor{rustd}{HTML}{3A6AA5}
+\definecolor{extc}{HTML}{E2F0DC}\definecolor{extd}{HTML}{4A8A3C}
+\definecolor{datac}{HTML}{FFF6D5}\definecolor{datad}{HTML}{A6861A}
+\definecolor{voicec}{HTML}{EFE6F7}\definecolor{voiced}{HTML}{7A4AA5}
+\definecolor{lossd}{HTML}{C8323C}\definecolor{lossc}{HTML}{FBE3E4}
+\definecolor{simd}{HTML}{4FB6F2}
+
+\tikzset{
+  >={Stealth[length=2.6mm,width=1.8mm]},
+  base/.style={draw, rounded corners=3pt, align=center, font=\small, inner sep=4pt, minimum height=15mm, line width=0.7pt},
+  torch/.style={base, fill=torchc, draw=torchd},
+  rust/.style={base, fill=rustc, draw=rustd},
+  ext/.style={base, fill=extc, draw=extd},
+  data/.style={base, fill=datac, draw=datad, rounded corners=0pt},
+  voice/.style={base, fill=voicec, draw=voiced},
+  loss/.style={draw=lossd, fill=lossc, rounded corners=7pt, dashed, line width=0.8pt, font=\small, align=center, inner sep=4pt},
+  flow/.style={->, line width=0.9pt},
+  zflow/.style={->, line width=1pt, draw=voiced, preaction={draw=white, line width=4.5pt, -}},
+  lflow/.style={<->, line width=0.9pt, draw=lossd, dashed},
+  lab/.style={font=\scriptsize, inner sep=2pt, align=center, fill=white},
+  band/.style={draw=black!15, rounded corners=6pt, fill=black!2.5, inner sep=7pt},
+  bandlab/.style={font=\footnotesize\bfseries, text=black!50, anchor=south west, inner sep=1pt},
+}
+\newcommand{\s}[1]{{\scriptsize #1}}
+
+\begin{document}
+\sbox\figbox{\begin{tikzpicture}
+
+% ======================================================= PRIOR: text (y = 3.2)
+\node[data,  text width=18mm] (text) at (0,3.2)   {Text\\ \s{French / English}};
+\node[rust,  text width=29mm] (ipa)  at (3.7,3.2) {espeak IPA +\\phone segments\\ \s{Rust planner (CHIMERA)}};
+\node[torch, text width=36mm] (plan) at (8.6,3.2) {\textbf{Planner = prior}\\ $p_\theta(s_t \mid \text{text}, d, z)$\\ \s{transformer $\to \mu_p,\sigma_p$ per 10 ms}\\ \s{durations $d$: real phones / duration head}};
+
+% ======================================================= POSTERIOR: speech (y = -3.2)
+\node[data,  text width=18mm] (rec)  at (0,-3.2)   {Real speech\\ \s{24 kHz}};
+\node[voice, text width=29mm] (feat) at (3.7,-3.2) {mel + WavLM\\+ pitch (pYIN)};
+\node[voice, text width=36mm] (enc)  at (8.6,-3.2) {\textbf{Voice encoder = posterior}\\ $q_\phi(s_t \mid \text{audio}, z)$\\ \s{frame encoder $\to \mu_q,\sigma_q$ per 10 ms}};
+
+% ======================================================= the connection
+\node[loss, minimum width=30mm] (kl) at (8.6,0) {$\mathrm{KL}\big(q_\phi \,\|\, p_\theta\big)$\\ \s{per frame, free bits}};
+\draw[lflow] (plan.south) -- (kl.north);
+\draw[lflow] (enc.north) -- (kl.south);
+
+% physical latent state
+\node[data, text width=31mm, minimum height=24mm, line width=1.1pt] (st) at (15.8,0) {\textbf{Physical state} $s_t$\\ \s{17 articulators (jaw, tongue,}\\ \s{lips, velum, larynx\,\dots)}\\ \s{abduction, breath, $f_0$}\\ \s{100 Hz, interpretable}};
+\draw[flow] (text) -- (ipa);
+\draw[flow] (ipa) -- (plan);
+\draw[flow] (rec) -- (feat);
+\draw[flow] (feat) -- (enc);
+\draw[flow] ($(plan.east)+(0,-0.25)$) -| node[lab, pos=0.32, above=1pt] {TTS: $s \sim p_\theta$ \;(temperature $\tau$)} (st.north);
+\draw[flow] (enc.east) -| node[lab, pos=0.32, below=1pt] {S2S \& training: $s \sim q_\phi$} (st.south);
+
+% ======================================================= DECODER: physics (y = 0)
+\node[torch, text width=26mm] (dyn) at (20.1,0) {Articulator \&\\source dynamics\\ \s{2nd order, 750 Hz}};
+\node[inner sep=0pt, anchor=west] (head) at (22.9,0) {\includegraphics[height=58mm]{head.png}};
+\node[draw=simd, line width=1.3pt, rounded corners=4pt, fit=(head), inner sep=3pt] (sim) {};
+\node[font=\small\bfseries, text=simd!65!black, above=2pt of sim] {Differentiable physical simulation};
+\node[font=\scriptsize, align=center, text=black!75, below=3pt of sim] (simsub) {GeomNet: articulators + body $\to$ tube areas\\
+  airway network with fitted losses $\to H(f,t)$\\glottal source, frication (PyTorch, 24 kHz)};
+\node[ext,  text width=25mm] (enh) at ($(sim.east)+(2.9,0)$) {\textbf{Enhancer}\\ \s{mel $\to$ mel residual}\\ \s{FiLM on $z$}};
+\node[ext,  text width=17mm] (voc) at ($(enh)+(3.4,0)$) {Vocos\\ \s{24 kHz}};
+\node[data, text width=14mm] (out) at ($(voc)+(2.6,0)$) {Audio};
+\draw[flow] (st) -- (dyn);
+\draw[flow] (dyn) -- (sim);
+\draw[flow] (sim) -- node[lab, above=1pt] {mel} (enh);
+\draw[flow] (enh) -- (voc);
+\draw[flow] (voc) -- (out);
+
+\node[loss, text width=33mm] (rec_l) at ($(out)+(0,-3.4)$) {$\mathcal{L}_\text{rec}$: multi-resolution mel\\+ adversarial, vs the\\encoded real speech};
+\draw[lflow] (out.south) -- (rec_l.north);
+
+% ======================================================= STYLE (y = -7.4)
+\node[data,  text width=20mm] (ref)  at (0,-7.4)   {Reference\\speech\\ \s{another utterance}};
+\node[voice, text width=36mm] (senc) at (4.6,-7.4) {\textbf{Style encoder (VAE)}\\ \s{mel + WavLM, attention pooling}\\ $\mu_z, \sigma_z \to z \sim \mathcal{N}(\mu_z,\sigma_z)$};
+\node[circle, draw=voiced, fill=voicec, line width=1pt, minimum size=11mm, font=\large] (z) at (8.6,-7.4) {$z$};
+\node[voice, text width=52mm] (vmap) at (sim.south |- z) {\textbf{Voice map}: $z \to$ body + source\\ \s{size, pharynx, tongue, lips, folds}\\ \s{$f_0$ range, breath, open phase, spectral tilt}};
+\draw[flow, draw=voiced] (ref) -- (senc);
+\draw[flow, draw=voiced] (senc) -- (z);
+\draw[zflow] (z) -- (enc.south);
+\draw[zflow] (z.east) -- ++(2.4,0) |- ($(plan.east)+(0,0.4)$);
+\draw[zflow] (z.east) -- (vmap.west);
+\draw[zflow] (vmap.north) -- node[lab, right=2pt, pos=0.55] {body, source} (simsub.south);
+\draw[zflow] (z.south) -- ++(0,-1.75) -| (enh.south);
+\node[loss, text width=40mm] (zl) at ($(senc.south)+(0,-1.25)$) {$\mathrm{KL}\big(q(z)\,\|\,\mathcal{N}(0,I)\big)$ + InfoNCE on $\mu_z$\\ \s{(speaker identity, not the room)}};
+
+% ======================================================= bands
+\begin{scope}[on background layer]
+  \node[band, fit=(text)(ipa)(plan)] (b1) {};
+  \node[bandlab] at (b1.north west) {TEXT $\to$ PRIOR};
+  \node[band, fit=(rec)(feat)(enc)] (b2) {};
+  \node[bandlab] at (b2.north west) {SPEECH $\to$ POSTERIOR};
+  \node[band, fit=(ref)(senc)(z)(zl)] (b3) {};
+  \node[bandlab] at (b3.north west) {STYLE};
+  \node[band, fit=(st)(dyn)(sim)(simsub)(enh)(voc)(out)(rec_l), inner ysep=14pt] (b4) {};
+  \node[bandlab] at (b4.north west) {DECODER: PHYSICS + POLISH};
+\end{scope}
+
+% ======================================================= legend
+\begin{scope}[shift={($(b3.south west)+(0,-1.2)$)}, every node/.style={font=\scriptsize, minimum height=6mm, inner sep=3pt, anchor=west}]
+  \node[rust, minimum height=6mm]  (l1) at (0,0) {Rust engine};
+  \node[torch, minimum height=6mm] (l2) at ($(l1.east)+(0.3,0)$) {PyTorch, differentiable};
+  \node[voice, minimum height=6mm] (l3) at ($(l2.east)+(0.3,0)$) {voice / style inference};
+  \node[ext, minimum height=6mm]   (l4) at ($(l3.east)+(0.3,0)$) {neural post-processing};
+  \node[data, minimum height=6mm]  (l5) at ($(l4.east)+(0.3,0)$) {data / latent};
+  \node[loss, rounded corners=3pt] (l6) at ($(l5.east)+(0.3,0)$) {training loss};
+  \node[anchor=west, text=black!70, font=\scriptsize] at ($(l6.east)+(0.5,0)$) {Joint objective: $\mathcal{L}_\text{rec} + \beta_s\,\mathrm{KL}(q_\phi\|p_\theta) + \beta_z\,\mathrm{KL}(z) + \lambda\,\mathrm{InfoNCE}$ + anchors to the current encoder and to articulator ranges};
+\end{scope}
+
+\end{tikzpicture}}%
+% page = the picture + a 10 pt border (the small TeX Live image has no standalone class)
+\pdfpagewidth=\dimexpr\wd\figbox+20pt\relax
+\pdfpageheight=\dimexpr\ht\figbox+\dp\figbox+20pt\relax
+\hoffset=-1in \voffset=-1in
+\shipout\vbox{\kern10pt\hbox{\kern10pt\usebox\figbox}}
+\end{document}

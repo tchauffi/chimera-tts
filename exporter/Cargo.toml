@@ -1,0 +1,13 @@
+[package]
+name = "chimera-export"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+chimera = { path = "../third_party/chimera-vocal-synth/crates/chimera" }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[workspace]
+
+[profile.release]
+opt-level = 3

@@ -1,0 +1,214 @@
+% ======================================================================================
+\section{The differentiable core}\label{sec:core}
+
+The core is three modules that mirror three Rust functions, plus \code{ChimeraVowel} which chains them.
+All three are written so that the default (``hard'') mode reproduces Rust exactly and an optional ``soft'' mode
+smooths the few non-differentiable points.
+
+\subsection{Articulators to areas: \texttt{geom.py}, \texttt{tract.py}}
+\path{tract.py} ports \code{HumanVocalTract::compute} and \code{resample} from \path{human.rs}, and
+\path{geom.py} the 2-D helpers of \path{anatomy/geom.rs} (Bézier, arcs, Catmull--Rom, ray/polyline crossings,
+projection on a polyline, signed distance to a polygon). One posture is processed per call: the outlines have
+posture-dependent numbers of points, so frames are not batched. Inside a call everything is vectorised torch in
+float64. Python control flow only branches on \emph{values}, as the Rust does (for example, whether a lip point lies
+ahead of the teeth), never on the autograd graph, so each call differentiates the branch it took.
+\code{Tract.frame(artic)} returns the grid (distances, areas, arc length), the outlines and the velum port;
+\code{Tract.resample(artic, frame, 18, 18)} returns the pharynx and oral areas, their per-section minima and the two
+tube lengths. A smooth \code{hyp} (hypot with $10^{-30}$ inside the square root) keeps gradients finite at
+coincident points. The geometry is the slow part: \path{geomnet.py} quotes about 30\,ms per posture, and the full
+articulators $\to |H|$ path took 55\,s for 300 postures (0.18\,s each) when re-measured for this report on a machine
+busy with other jobs. This is why a surrogate is planned for per-frame use (\S\ref{sec:renderer}).
+
+\subsection{Areas to lumped elements: \texttt{elements.py}}
+\code{linear\_elements()} ports \code{AirwayNetwork::linear\_elements()}; it takes the per-body constants, node
+areas and lengths $[B,N]$, port areas $[B,N_B]$ and the \code{hard} flag.
+\code{Static} holds the per-body constants, read from the \code{inputs} block that
+\path{patches/0001-linear-inputs.patch} exposes (branch kinds, port lengths and slits, wall perimeters, viscous
+factors, thresholds). With $A_a, A_b$ and $\Delta_a, \Delta_b$ the areas and lengths of the two nodes of a branch:
+\begin{align*}
+\text{series branch:}\quad & L = \rho\Big(\frac{\Delta_a}{2A_a} + \frac{\Delta_b}{2A_b}\Big),\qquad
+R = \tfrac12 r_v \sum_{k\in\{a,b\}} P_k\,\Delta_k\,\frac{\sqrt{A_k}}{A_k^{2}}\,f_k,\\
+& \text{open iff } \min(A_a,A_b) \ge A_\text{closed},\\[2pt]
+\text{port branch:}\quad & L = \rho\,\frac{\ell}{A_p} \;(+\text{half sections}),\qquad
+\text{open iff } A_p \ge A_\text{closed},\\
+& R = R_\text{extra} + \begin{cases} 12\mu\,\ell\,w^2/A_p^3 & \text{slit of width } w \text{ (glottis)},\\
+r_v\,2\sqrt{\pi}\,\ell\,\sqrt{A_p}/A_p^2 & \text{otherwise,}\end{cases}\\[2pt]
+\text{node:}\quad & C = \frac{\max(A, A_\text{min})\,\Delta}{\rho c^2},\qquad
+S_\text{wall} = P\,\sqrt{\max(A, A_\text{min})}\,\Delta,\qquad A_\text{rad} = \max(A, 10^{-4}),
+\end{align*}
+with $r_v = \sqrt{\rho\mu\omega_v/2}\cdot\text{scale}$ (a fixed viscous reference frequency), $P$ the wall perimeter
+factor, $A_\text{closed} = 2\times10^{-4}$\,cm$^2$ and $A_\text{min} = 0.02$\,cm$^2$.
+
+\textbf{Hard vs soft.} \code{hard=True} uses \code{clamp} floors and a 0/1 open gate, and matches Rust to
+rtol $10^{-12}$. \code{hard=False} replaces each floor $\max(x, a)$ by $a + \mathrm{softplus}_\beta(x - a)$ with
+$\beta = 50/a$, and each gate by a sigmoid in log-area, $\sigma\big(s\,(\ln A - \ln A_\text{closed})\big)$ with
+$s = 4$ by default, so gradients still reach closed or nearly closed sections. Fitting optimises in soft mode and
+reports results in hard mode.
+
+\subsection{Transfer function: \texttt{transfer.py}}\label{sec:transfer}
+\code{transfer\_function()} ports \path{frequency.rs::transfer_function}. Its inputs are the topology, the
+branch inertances, resistances and gates $[B,N_B]$, the node compliances and wall areas $[B,N]$, the radiator areas
+and the frequencies. It returns $U_\text{rad}/U_\text{in}$ for a unit volume velocity injected at
+node 13, as a magnitude $[B,F]$ or, with \code{complex\_out=True}, as a complex tensor (phase included). It is
+batched over configurations $B$ and frequencies $F$ (shared $[F]$ or per-configuration $[B,F]$) and runs in
+complex128 for float64 inputs and complex64 for float32. A later addition (\code{return\_nodes}) returns the
+complex pressure at every node instead; it is used by the renderer (\S\ref{sec:renderer}).
+
+\textbf{Admittances.} At angular frequency $\omega$, node $k$ has the shunt admittance
+\[
+Y_k = j\omega C_k \;+\; \frac{S_k}{r_k + j(\omega m_k - k_k/\omega)} \;+\; \underbrace{\frac{1}{R_\text{rad}} + \frac{1}{j\omega L_\text{rad}}}_{\text{lips, nostrils}},
+\qquad R_\text{rad} = \frac{128\rho c}{9\pi^2 A_\text{rad}},\quad L_\text{rad} = \frac{8\rho}{3\pi\sqrt{\pi A_\text{rad}}},
+\]
+where $m_k, r_k, k_k$ are the wall mass, resistance and stiffness per unit area and $S_k$ the wall area. The
+fixed-pressure lung node gets a conductance of $10^{30}$. Branch $j$ has the series impedance
+$Z_j = R_j + j\omega L_j$ and a gate $g_j\in[0,1]$ (1 = open).
+
+\textbf{Tree elimination.} Removing the glottis port (\code{cut}; an ideal flow source has infinite internal impedance,
+which decouples the subglottal system) leaves a tree rooted at the injection node. \code{Topology} computes a
+breadth-first order once per body. Per frequency, in parallel over the batch:
+\begin{enumerate}
+  \item \emph{Leaves to root.} In reverse BFS order, each node $k$ with parent $m$ through branch $j$ is
+    replaced by its equivalent admittance seen from the parent, $Y^\text{eq}_k = g_j\,y_k/(1+Z_j\,y_k)$, which is
+    added to the parent: $y_m \leftarrow y_m + Y^\text{eq}_k$ ($y_k$ already includes $k$'s own subtree).
+  \item \emph{Root to leaves.} The root pressure is $p_\text{root} = 1/y_\text{root}$. In BFS order, the flow into
+    $k$'s subtree is $U_j = p_m Y^\text{eq}_k$ and $p_k = p_m - Z_j U_j$. A reach factor (product of gates along the
+    path) zeroes nodes behind a closed branch.
+  \item \emph{Radiated flow.} $U_\text{rad} = \sum_{k\in\text{rad}} p_k\,Y_{\text{rad},k} + \sum_k w_k\, p_k\,Y_{\text{wall},k}$,
+    with $w_k = 0.25$ on pharynx and oral nodes (skin radiation).
+\end{enumerate}
+The cost is $O(N)$ per frequency and the whole computation is differentiable, including in the complex output.
+Figure~\ref{fig:tree} shows the tree and the two passes.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  nd/.style={circle, fill=black, inner sep=0pt, minimum size=5pt},
+  gn/.style={circle, draw=black!45, fill=white, inner sep=0pt, minimum size=5pt},
+  imp/.style={draw, fill=white, minimum width=5.5mm, minimum height=2.4mm, inner sep=0pt, line width=0.5pt},
+  wire/.style={line width=0.6pt},
+  tl/.style={font=\scriptsize, align=center, inner sep=1pt},
+  num/.style={font=\tiny, text=black!70, inner sep=1pt},
+  ground/.pic={\draw[line width=0.6pt] (0,0) -- (0,-0.22) (-0.16,-0.22) -- (0.16,-0.22) (-0.10,-0.28) -- (0.10,-0.28) (-0.04,-0.34) -- (0.04,-0.34);},
+]
+  % ---- subglottal part (not part of the linear solve)
+  \node[gn] (lu) at (0,0) {}; \node[num, below=2pt] at (lu) {74};
+  \node[tl, text=black!55, above=3pt] at (lu) {lungs};
+  \node[gn] (t0) at (0.9,0) {}; \node[gn] (t12) at (1.8,0) {};
+  \draw[wire, black!45] (lu) -- (t0); \draw[wire, black!45, dotted] (t0) -- (t12);
+  \node[tl, text=black!55, above=3pt] at (1.35,0) {trachea};
+  \node[num, below=2pt] at (t0) {0}; \node[num, below=2pt] at (t12) {12};
+  \draw[wire, black!45] (t12) -- (2.3,0);
+  \node[text=red!70!black, font=\bfseries] (cut) at (2.5,0) {$\times$};
+  \node[tl, text=red!70!black, anchor=north] at (2.4,-0.42) {glottis\\port cut};
+  \draw[wire] (2.7,0) -- (3.2,0);
+  % ---- pharynx (root = 13)
+  \node[nd] (p13) at (3.2,0) {}; \node[num, above left=1pt and 0pt] at (p13) {13};
+  \draw[<-, line width=0.8pt] (p13) -- ++(0,0.95) node[tl, above]{$U_\text{in}=1$};
+  \node[nd] (p14) at (4.6,0) {}; \node[num, above=2pt] at (p14) {14};
+  \node[nd] (p18) at (6.0,0) {}; \node[num, above=2pt] at (p18) {18};
+  \node[nd] (p30) at (8.0,0) {}; \node[num, below left=1pt and 0pt] at (p30) {30};
+  \draw[wire] (p13) -- node[imp, label={[tl, yshift=-1pt]below:$Z_j=R_j+j\omega L_j$}] {} (p14);
+  \draw[wire] (p14) -- node[imp] {} (p18);
+  \draw[wire, dotted] (p18) -- (7.2,0); \draw[wire] (7.2,0) -- node[imp] {} (p30);
+  \node[tl, above=3pt] at (6.0,0.3) {pharynx};
+  % representative shunt at node 14
+
+  % piriform fossa (side branch)
+  \draw[wire] (p18) -- (6.0,-0.75);
+  \node[nd] (f71) at (6.0,-1.2) {}; \node[nd] (f73) at (7.0,-1.2) {};
+  \draw[wire] (6.0,-0.75) -- (f71); \draw[wire] (f71) -- node[imp] {} (f73);
+  \node[num, left=2pt] at (f71) {71}; \node[num, right=2pt] at (f73) {73};
+  \node[tl, below=3pt] at (6.5,-1.2) {piriform fossa};
+  % ---- oral cavity
+  \node[nd] (o31) at (9.2,0) {}; \node[num, above right=1pt and 0pt] at (o31) {31};
+  % representative shunt at node 31
+  \draw[wire] (o31) -- (9.2,-0.45) node[imp, minimum width=2.4mm, minimum height=5mm, anchor=north] (y31) {};
+  \pic at ($(y31.south)$) {ground};
+  \node[tl, right=1pt] at (y31.east) {$Y_k$};
+  \node[nd] (o48) at (11.4,0) {}; \node[num, below left=1pt and 0pt] at (o48) {48};
+  \draw[wire] (p30) -- node[imp] {} (o31);
+  \draw[wire, dotted] (o31) -- (10.3,0); \draw[wire] (10.3,0) -- node[imp] {} (o48);
+  \node[tl, above=3pt] at (10.3,0.15) {oral};
+  \draw[wire] (o48) -- (12.6,0) node[imp, minimum width=2.4mm, minimum height=5mm, anchor=north, yshift=0mm] (lips) at (12.6,-0.2) {};
+  \draw[wire] (12.6,0) -- (lips.north);
+  \pic at (lips.south) {ground};
+  \node[tl, right=2pt] at (lips.east) {lips\\$Y_\text{rad}$};
+  % ---- velum port and nasal cavity
+  \node[nd] (n49) at (9.2,1.8) {}; \node[num, above left=0pt and 0pt] at (n49) {49};
+  \draw[wire] (p30) -- node[imp, sloped] {} node[tl, left=6pt, pos=0.5] {velum\\port} (n49);
+  \node[nd] (n59) at (10.3,1.8) {}; \node[num, below=2pt] at (n59) {59};
+  \node[nd] (n70) at (11.4,1.8) {}; \node[num, below left=1pt and 0pt] at (n70) {70};
+  \draw[wire, dotted] (n49) -- (n59); \draw[wire] (n59) -- node[imp] {} (n70);
+  \node[tl, above=3pt] at (9.75,1.9) {nasal};
+  \draw[wire] (n59) -- node[imp, rotate=90] {} (10.3,2.9);
+  \node[gn, fill=black] (s75) at (10.3,2.9) {}; \node[num, left=2pt] at (s75) {75};
+  \node[tl, right=2pt] at (s75) {sinus};
+  \draw[wire] (n70) -- (12.6,1.8) -- (12.6,1.6) node[imp, minimum width=2.4mm, minimum height=5mm, anchor=north] (nos) {};
+  \pic at (nos.south) {ground};
+  \node[tl, right=2pt] at (nos.east) {nostrils\\$Y_\text{rad}$};
+  % ---- the two passes
+  \draw[->, line width=0.9pt, rustd] (12.2,-2.0) -- node[tl, below=2pt, text=rustd] {\textbf{1. elimination, leaves $\to$ root:}
+     $Y^\text{eq}_k = g_j\,y_k/(1+Z_j y_k)$, added to the parent's $y_m$} (3.2,-2.0);
+  \draw[->, line width=0.9pt, torchd] (3.2,-2.9) -- node[tl, below=2pt, text=torchd] {\textbf{2. back-substitution, root $\to$ leaves:}
+     $p_\text{root}=1/y_\text{root}$,\; $p_k = p_m - Z_j\,(p_m Y^\text{eq}_k)$;\; then $U_\text{rad}=\sum p_k Y_\text{rad}$} (12.2,-2.9);
+\end{tikzpicture}
+\caption{The linearised airway as a tree (male body; node numbers as in Table~\ref{tab:net}, dotted segments stand
+for runs of sections). Every node has a shunt $Y_k$ (compliance, yielding wall; one is drawn at node 31) and every
+branch a series $Z_j$ with an open gate $g_j$. The glottis port is cut, so the trachea and lungs (grey) drop out
+and the tree is rooted at the injection node 13. The solve is one pass from the leaves to the root and one back.}
+\label{fig:tree}
+\end{figure}
+
+\subsection{End-to-end vowel model: \texttt{model.py}}
+\code{ChimeraVowel(ref\_json)} reads the topology, the per-body constants and a template of the network inputs
+from an exporter dump, then for a list of articulator dicts: computes the geometry, writes the 18+18 tube areas
+and section lengths (each tube length floored at $18\,\Delta x_\text{stable}$, as in Rust) and the velum port into
+the template, builds the elements and returns $|H|$ on the dump's frequency grid or on given frequencies.
+\code{return\_areas=True} also returns the 36 tube areas (used by the smoothness prior).
+
+\subsection{Verification}\label{sec:verify}
+The exporter dumps 300 random postures (\code{chimera-export 300 7 data/ref.json}), with Rust's own elements,
+inputs, geometry frame and $|H|$ at 360 log-spaced frequencies from 60\,Hz to 8\,kHz. The tests in \path{tests/}
+compare against it; the thresholds in the tests are loose, the measured errors are much smaller
+(Table~\ref{tab:verify}, re-measured for this report).
+
+\begin{table}[h]
+\centering\small
+\caption{Agreement with Rust on \texttt{data/ref.json} (300 random postures; geometry on the first 100).}
+\label{tab:verify}
+\begin{tabularx}{\textwidth}{@{}L l r r@{}}
+\toprule
+Quantity & Test (\texttt{tests/}) & Threshold & Measured max error \\
+\midrule
+$|H|$ from Rust's elements & \code{test\_matches\_rust} & $10^{-6}$\,dB & $7.0\times10^{-11}$\,dB \\
+Elements from Rust's inputs (hard mode) & \code{test\_elements\_match\_rust} & rtol $10^{-12}$ & passes \\
+Grid distances and areas; tube areas, minima & \code{test\_frame\_and\_tubes\_\ldots} & $10^{-9}$ & $6.6\times10^{-14}$\,cm$^2$ (areas) \\
+Network inputs from articulators & \code{test\_network\_inputs\_\ldots} & atol $10^{-10}$ & passes \\
+$|H|$ end to end from articulators & \code{test\_end\_to\_end\_\ldots} & $10^{-6}$\,dB & $3.9\times10^{-11}$\,dB \\
+Finite, non-zero gradients & \code{test\_gradients\_\ldots}, \code{test\_soft\_\ldots} & -- & passes \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Performance}
+Batched over frames, the elements and transfer function run on the GPU. Measured on an RTX 5070 Ti for a 4\,s
+utterance (400 frames of 10\,ms, 257 frequency bins from 0 to 8\,kHz, complex output, backward through the areas):
+
+\begin{table}[h]
+\centering\small
+\caption{Elements + transfer function, 400 frames $\times$ 257 bins (benchmark run during development; script kept as
+\texttt{data/\_bench\_frames.py}, not under version control).}
+\label{tab:perf}
+\begin{tabular}{@{}l r r r@{}}
+\toprule
+Device, precision & Forward & Forward + backward & Peak memory \\
+\midrule
+GPU, float64 & 10\,ms & 166\,ms & 1.9\,GB \\
+GPU, float32 & 6\,ms & 81\,ms & 0.95\,GB \\
+CPU, float64 (100 frames only) & 45\,ms & 545\,ms & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+Float32 stays within 0.002\,dB and 0.009\,rad of float64, which is enough for audio rendering; fitting keeps
+float64. An earlier benchmark of the batched transfer function alone found the GPU about 5$\times$ faster than
+the CPU. The per-posture geometry stays on the CPU.

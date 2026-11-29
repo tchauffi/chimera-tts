@@ -1,0 +1,394 @@
+diff --git a/src/ui/App.tsx b/src/ui/App.tsx
+index 12f799e..d11c042 100644
+--- a/src/ui/App.tsx
++++ b/src/ui/App.tsx
+@@ -18,6 +18,7 @@ import { CreatureView } from "./components/CreatureView.tsx";
+ import { BeatboxRight, BeatOverlay, beatInfo, beatSlots } from "./components/BeatboxPanel.tsx";
+ import { SingRight, singInfo, singWords } from "./components/SingPanel.tsx";
+ import { FitRight } from "./components/FitPanel.tsx";
++import { NeuralRight } from "./components/NeuralPanel.tsx";
+ import type { Mode } from "./store.ts";
+ import type { BodyName } from "../worklet/protocol.ts";
+ import { BodyPad } from "./components/BodyPad.tsx";
+@@ -76,6 +77,7 @@ function TopBar() {
+                 { value: "bestiary", label: "Bestiary" },
+                 { value: "beatbox", label: "Beatbox" },
+                 { value: "fit", label: "Fit" },
++                { value: "neural", label: "Neural" },
+               ]
+         }
+       />
+@@ -224,7 +226,7 @@ function Wall() {
+       <TopBar />
+       <main className={`wall wall-${mode}`}>
+         <LeftScreen />
+-        {mode === "play" ? <PlayRight /> : mode === "speak" ? <SpeakRight /> : mode === "sing" ? <SingRight /> : mode === "beatbox" ? <BeatboxRight /> : mode === "fit" ? <FitRight /> : <BestiaryRight />}
++        {mode === "play" ? <PlayRight /> : mode === "speak" ? <SpeakRight /> : mode === "sing" ? <SingRight /> : mode === "beatbox" ? <BeatboxRight /> : mode === "fit" ? <FitRight /> : mode === "neural" ? <NeuralRight /> : <BestiaryRight />}
+       </main>
+       {inPlugin && <ResizeGrip />}
+     </div>
+diff --git a/src/ui/components/NeuralPanel.tsx b/src/ui/components/NeuralPanel.tsx
+new file mode 100644
+index 0000000..e174b93
+--- /dev/null
++++ b/src/ui/components/NeuralPanel.tsx
+@@ -0,0 +1,227 @@
++import { useEffect, useRef, useState } from "react";
++import { useStore } from "../store.ts";
++import { neuralInfo, neuralSpeak, neuralVoice, wavUrl, type NeuralInfo, type NeuralLang, type NeuralSpeech, type NeuralVoice } from "../neuralClient.ts";
++import type { HumanArtic } from "../../wasm/engine.ts";
++import { Slider } from "./Controls.tsx";
++import { ActionBar, PrimaryButton } from "./ActionBar.tsx";
++import { Chip, Screen } from "./Screen.tsx";
++import { TubeView } from "./TubeView.tsx";
++import { VowelMap } from "./VowelMap.tsx";
++
++const EXAMPLES: Record<NeuralLang, string[]> = {
++  fr: ["Bonjour, je suis une voix synthétique.", "La physique de la voix humaine est fascinante.", "Pouvez-vous me dire où se trouve la gare, s'il vous plaît ?"],
++  en: ["Hello, I am a synthetic voice.", "The physics of the human voice is fascinating.", "Could you tell me the way to the station, please?"],
++};
++
++const BODY_LABEL: Record<string, string> = { scale: "Size", pharynx: "Pharynx", tongue_radius: "Tongue", lip_width: "Lips", fold_length: "Folds", open_phase: "Open phase" };
++
++/** Neural mode: text through a planner trained on real speech and a differentiable copy of this voice's physics,
++ * with any body or a voice imitated from a recording, and an optional enhancer. The face and the tube follow the
++ * articulators the server used, frame by frame, while the audio plays. */
++export function NeuralRight() {
++  const body = useStore((s) => s.body);
++  const setBody = useStore((s) => s.setBody);
++  const setArtic = useStore((s) => s.setArtic);
++  const [info, setInfo] = useState<NeuralInfo | null | undefined>(undefined);
++  const [text, setText] = useState(EXAMPLES.fr[0]);
++  const [lang, setLang] = useState<NeuralLang>("fr");
++  const [enhance, setEnhance] = useState(true);
++  const [strength, setStrength] = useState(1.0);
++  const [voice, setVoice] = useState<NeuralVoice | null>(null);
++  const [useVoice, setUseVoice] = useState(false);
++  const [file, setFile] = useState<File | null>(null);
++  const [busy, setBusy] = useState<string | null>(null);
++  const [error, setError] = useState<string | null>(null);
++  const [last, setLast] = useState<NeuralSpeech | null>(null);
++  const [playing, setPlaying] = useState(false);
++  const [word, setWord] = useState<string>("");
++  const audio = useRef<HTMLAudioElement | null>(null);
++  const raf = useRef(0);
++
++  useEffect(() => {
++    void neuralInfo().then(setInfo);
++    return () => {
++      cancelAnimationFrame(raf.current);
++      audio.current?.pause();
++    };
++  }, []);
++
++  const stop = () => {
++    cancelAnimationFrame(raf.current);
++    audio.current?.pause();
++    setPlaying(false);
++    setWord("");
++  };
++
++  /** play the audio and drive the face with the server's articulators, in step with it */
++  const play = (sp: NeuralSpeech) => {
++    stop();
++    if (audio.current?.src) URL.revokeObjectURL(audio.current.src);
++    const a = new Audio(wavUrl(sp.wav));
++    audio.current = a;
++    const names = sp.frames.names as (keyof HumanArtic)[];
++    const tick = () => {
++      const k = Math.min(sp.frames.x.length - 1, Math.max(0, Math.round(a.currentTime * 100) - 1));
++      const row = sp.frames.x[k];
++      const pose: Partial<HumanArtic> = {};
++      names.forEach((n, i) => {
++        pose[n] = row[i];
++      });
++      setArtic(pose, false);
++      const w = sp.words.find((x) => a.currentTime >= x.t0 && a.currentTime < x.t1);
++      setWord(w ? w.word : "");
++      if (!a.paused && !a.ended) raf.current = requestAnimationFrame(tick);
++    };
++    a.onplay = () => {
++      setPlaying(true);
++      raf.current = requestAnimationFrame(tick);
++    };
++    a.onended = () => {
++      setPlaying(false);
++      setWord("");
++    };
++    void a.play();
++  };
++
++  const speak = async () => {
++    if (busy || !text.trim()) return;
++    setBusy("Synthesizing…");
++    setError(null);
++    try {
++      const sp = await neuralSpeak({ text, lang, enhance, strength, ...(useVoice && voice ? { voice_id: voice.voice_id } : { body }) });
++      setLast(sp);
++      play(sp);
++    } catch (e) {
++      setError(e instanceof Error ? e.message : String(e));
++    } finally {
++      setBusy(null);
++    }
++  };
++
++  const imitate = async () => {
++    if (!file || busy) return;
++    setBusy("Listening to the recording…");
++    setError(null);
++    try {
++      const v = await neuralVoice(file);
++      setVoice(v);
++      setUseVoice(true);
++      setBody(v.mix); // the pad shows the closest blend; the synthesis uses the exact parameters
++      setStrength(1);
++    } catch (e) {
++      setError(e instanceof Error ? e.message : String(e));
++    } finally {
++      setBusy(null);
++    }
++  };
++
++  const down = info === null || (info && !info.available);
++  const status = down
++    ? "The torch server isn't running or has no trained models. Start it with: python -m diff_chimera.app --port 8791"
++    : error
++      ? error
++      : busy
++        ? busy
++        : last
++          ? `${playing && word ? `“${word}”   ` : ""}${last.frames.x.length / 100} s of speech, made in ${last.seconds.toFixed(2)} s · ${Math.round(last.f0)} Hz · ${last.enhanced ? "enhanced" : "physics only"}`
++          : "Type something, pick a body above the face (or imitate a recording), and press Speak.";
++
++  return (
++    <div className="right right-neural">
++      <ActionBar label="Voice" onSpace={() => (playing ? stop() : void speak())}>
++        <PrimaryButton label={busy ? "Wait" : "Speak"} playing={playing} busy={busy} onClick={() => (playing ? stop() : void speak())} />
++        <Chip on={lang === "fr"} onClick={() => { setLang("fr"); setText(EXAMPLES.fr[0]); }}>
++          Français
++        </Chip>
++        <Chip on={lang === "en"} onClick={() => { setLang("en"); setText(EXAMPLES.en[0]); }}>
++          English
++        </Chip>
++        {last && !playing && (
++          <Chip toggle={false} onClick={() => play(last)}>
++            Replay
++          </Chip>
++        )}
++      </ActionBar>
++      <Screen className="s-say" label="What to say">
++        <div className="say">
++          <div className="say-row">
++            <textarea
++              value={text}
++              onChange={(e) => setText(e.target.value)}
++              onKeyDown={(e) => {
++                if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void speak();
++                e.stopPropagation();
++              }}
++              rows={2}
++              lang={lang}
++              aria-label="Text to speak"
++              placeholder="Type something for the voice to say"
++            />
++          </div>
++          <div className="neural-examples">
++            {EXAMPLES[lang].map((x) => (
++              <Chip key={x} toggle={false} onClick={() => setText(x)}>
++                {x.length > 34 ? x.slice(0, 32) + "…" : x}
++              </Chip>
++            ))}
++          </div>
++          <p className={`fit-status${error || down ? " err" : ""}`} role="status" aria-live="polite">
++            {status}
++          </p>
++        </div>
++      </Screen>
++      <Screen className="s-neural-voice" title="Voice" sub={useVoice && voice ? "Imitated from a recording" : "The body above the face"}>
++        <div className="fit-form">
++          <label className="chip fit-file">
++            {file ? file.name : "Choose a recording"}
++            <input type="file" accept="audio/*" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
++          </label>
++          <Chip toggle={false} tone="amber" disabled={!file || !!busy || down || info?.imitation === false} onClick={() => void imitate()}>
++            Imitate this voice
++          </Chip>
++          {voice && (
++            <Chip on={useVoice} onClick={() => setUseVoice(!useVoice)}>
++              Use the imitated voice
++            </Chip>
++          )}
++        </div>
++        {voice && (
++          <dl className="neural-body">
++            {Object.entries(voice.body).map(([k, v]) => (
++              <div key={k}>
++                <dt>{BODY_LABEL[k] ?? k}</dt>
++                <dd>{v.toFixed(2)}</dd>
++              </div>
++            ))}
++            <div>
++              <dt>Pitch</dt>
++              <dd>{Math.round(voice.f0)} Hz</dd>
++            </div>
++          </dl>
++        )}
++        <p className="fit-status">
++          {useVoice && voice
++            ? "The voice latent inferred from the recording sets the body and the pitch; the enhancer also uses it for the timbre."
++            : "Male, female, child or any blend on the pad: the planner speaks through that body's physics."}
++        </p>
++      </Screen>
++      <Screen className="s-neural-enh" title="Enhancer" sub="Physics, then a learned spectrum and a neural vocoder">
++        <div className="fit-form">
++          <Chip on={enhance} disabled={info?.enhancer === false} onClick={() => setEnhance(!enhance)}>
++            {enhance ? "Enhancer on" : "Physics only"}
++          </Chip>
++        </div>
++        <div className="neural-slider">
++          <Slider label="Strength" value={strength} min={0} max={1} step={0.05} onChange={setStrength} format={(v) => `${Math.round(v * 100)} %`} />
++        </div>
++        <p className="fit-status">About 50 % keeps text-to-speech as intelligible as the physics alone and sounds more natural; 100 % suits imitated voices.</p>
++      </Screen>
++      <Screen watch className="s-tube" title="Tube" sub="Glottis to lips">
++        <TubeView />
++      </Screen>
++      <Screen className="s-vowels" title="Vowels" sub="F1 / F2">
++        <VowelMap />
++      </Screen>
++    </div>
++  );
++}
+diff --git a/src/ui/neuralClient.ts b/src/ui/neuralClient.ts
+new file mode 100644
+index 0000000..5af7b95
+--- /dev/null
++++ b/src/ui/neuralClient.ts
+@@ -0,0 +1,69 @@
++// Client for the Neural mode of the torch server (diff-chimera: `python -m diff_chimera.app --port 8791`), through
++// the dev server's /torch proxy (vite.config.ts). Text goes through a planner trained on real speech and a
++// differentiable copy of this engine's physics (any body); an optional enhancer restores spectral detail and a
++// neural vocoder renders it. The server returns the audio and the articulators it used, 100 times a second, so this
++// UI's face and tube can follow them.
++import type { BodyMix } from "../wasm/engine.ts";
++
++export type NeuralLang = "fr" | "en";
++
++export interface NeuralSpeech {
++  /** base64 WAV, 24 kHz, 16-bit */
++  wav: string;
++  sr: number;
++  ipa: string;
++  /** realized articulators in the engine's names; row k sits at (k + 1) * 10 ms */
++  frames: { names: string[]; x: number[][]; f0: number[]; gate: number[] };
++  words: { word: string; t0: number; t1: number }[];
++  /** the six body parameters used (scale, pharynx, tongue_radius, lip_width, fold_length, open_phase) */
++  body: Record<string, number>;
++  f0: number;
++  enhanced: boolean;
++  seconds: number;
++}
++
++export interface NeuralVoice {
++  voice_id: string;
++  body: Record<string, number>;
++  f0: number;
++  /** the closest male / female / child blend, for the body pad (the synthesis uses the exact parameters) */
++  mix: BodyMix;
++}
++
++export interface NeuralInfo {
++  available: boolean;
++  enhancer: boolean;
++  imitation: boolean;
++  loaded: boolean;
++}
++
++async function json<T>(r: Response): Promise<T> {
++  const j = await r.json().catch(() => ({ error: `the server answered ${r.status}` }));
++  if (!r.ok || (j as { error?: string }).error) throw new Error((j as { error?: string }).error ?? `the server answered ${r.status}`);
++  return j as T;
++}
++
++export async function neuralInfo(): Promise<NeuralInfo | null> {
++  try {
++    const r = await fetch("/torch/api/neural/info");
++    return r.ok ? ((await r.json()) as NeuralInfo) : null;
++  } catch {
++    return null;
++  }
++}
++
++export async function neuralSpeak(req: { text: string; lang: NeuralLang; body?: BodyMix; voice_id?: string; enhance: boolean; strength: number }): Promise<NeuralSpeech> {
++  return json<NeuralSpeech>(await fetch("/torch/api/neural/speak", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(req) }));
++}
++
++export async function neuralVoice(file: File): Promise<NeuralVoice> {
++  return json<NeuralVoice>(await fetch("/torch/api/neural/voice", { method: "POST", body: file }));
++}
++
++/** a WAV in base64 -> an object URL an <audio> element can play */
++export function wavUrl(b64: string): string {
++  const bin = atob(b64);
++  const bytes = new Uint8Array(bin.length);
++  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
++  return URL.createObjectURL(new Blob([bytes], { type: "audio/wav" }));
++}
+diff --git a/src/ui/store.ts b/src/ui/store.ts
+index 27cecf0..10daf4c 100644
+--- a/src/ui/store.ts
++++ b/src/ui/store.ts
+@@ -11,7 +11,7 @@ import { singNoteOn, singNoteOff, stopSinging } from "./singing.ts";
+ import { stopSpeaking } from "./speech.ts";
+ import { connectMidi, disconnectMidi, type MidiStatus } from "./midi.ts";
+ 
+-export type Mode = "play" | "speak" | "sing" | "bestiary" | "beatbox" | "fit";
++export type Mode = "play" | "speak" | "sing" | "bestiary" | "beatbox" | "fit" | "neural";
+ 
+ export interface BeatState {
+   steps: (BeatStep | null)[];
+@@ -211,7 +211,7 @@ export const useStore = create<State>((set, get) => ({
+     }
+     if (prev === "sing") stopSinging();
+     // speech and song breathe by themselves: a held breath would drone under them
+-    if (m === "speak" || m === "sing") set({ hold: false });
++    if (m === "speak" || m === "sing" || m === "neural") set({ hold: false });
+     if (m === "beatbox") {
+       // a beatboxer waits with the jaw nearly closed; the sounds bring their own breath
+       set({ hold: false });
+diff --git a/src/ui/styles.css b/src/ui/styles.css
+index e6fe45a..64cc1c5 100644
+--- a/src/ui/styles.css
++++ b/src/ui/styles.css
+@@ -1292,6 +1292,30 @@ button.primary.large {
+   .right-fit { grid-template-columns: minmax(0, 1fr); grid-template-areas: "act" "load" "vowels" "chart" "tube" "spec"; }
+ }
+ 
++/* ---------- Neural: text through the trained planner and the torch physics (any body, or an imitated voice), with
++   an optional enhancer; the face and the tube follow the server's articulators while the audio plays */
++.right-neural {
++  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
++  grid-template-rows: auto auto auto minmax(min-content, 200fr);
++  grid-template-areas: "act act" "say say" "nvoice nenh" "tube vowels";
++}
++.right-neural .s-say { grid-area: say; }
++.s-neural-voice { grid-area: nvoice; }
++.s-neural-enh { grid-area: nenh; }
++.neural-examples { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
++.neural-slider { margin-top: 12px; max-width: 360px; }
++.neural-body { display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 6px 14px; margin: 12px 0 0; }
++.neural-body div { display: flex; flex-direction: column; }
++.neural-body dt { font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--label); }
++.neural-body dd { margin: 2px 0 0; font-size: 14px; color: var(--ink); }
++@media (max-width: 1100px) {
++  .right-neural { grid-template-rows: none; grid-auto-rows: auto; }
++  .right-neural .screen-body { min-height: 150px; }
++}
++@media (max-width: 640px) {
++  .right-neural { grid-template-columns: minmax(0, 1fr); grid-template-areas: "act" "say" "nvoice" "nenh" "tube" "vowels"; }
++}
++
+ /* ---------- the action bar: each tab's one bright button, in the same place at the top of the
+    right column, with the few settings that belong beside it */
+ .action-bar {

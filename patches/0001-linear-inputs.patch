@@ -1,0 +1,25 @@
+diff --git a/crates/chimera/src/airway/network.rs b/crates/chimera/src/airway/network.rs
+index e8cc693..fec58ca 100644
+--- a/crates/chimera/src/airway/network.rs
++++ b/crates/chimera/src/airway/network.rs
+@@ -1257,6 +1257,20 @@ impl AirwayNetwork {
+         }
+     }
+ 
++    /// (diff-chimera patch) Raw inputs of `linear_elements`, for porting it to other frameworks.
++    pub fn linear_inputs(&self) -> serde_json::Value {
++        serde_json::json!({
++            "b_kind": self.b_kind, "area_target": self.area_target, "dx_target": self.dx_target,
++            "port_area_target": self.port_area_target, "port_len": self.port_len,
++            "port_half": self.port_half, "port_slit": self.port_slit,
++            "port_extra_r": self.port_extra_r, "wall_perim": self.wall_perim,
++            "visc_f": self.visc_f, "has_wall": self.has_wall,
++            "viscous_scale": self.viscous_scale, "viscous_omega": self.viscous_omega,
++            "closed_area": self.closed_area, "min_node_area": self.min_node_area,
++            "node_tube": self.node_tube,
++        })
++    }
++
+     /// Tube index of a node.
+     pub fn tube_of_node(&self, node: usize) -> usize {
+         self.node_tube[node]

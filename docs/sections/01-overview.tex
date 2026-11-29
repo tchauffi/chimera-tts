@@ -1,0 +1,228 @@
+% ======================================================================================
+\section{Goals, scope and status}\label{sec:overview}
+
+\textbf{Upstream.} CHIMERA (\url{https://github.com/jamesondh/chimera-vocal-synth}, MIT) is cloned, unmodified
+except for two patches, in \path{third_party/chimera-vocal-synth} (git-ignored). Its human voice is a chain of
+explicit physical stages: articulators $\to$ mid-sagittal outlines (\path{anatomy/human.rs}) $\to$ an area function
+resampled into a pharynx tube and an oral tube $\to$ the lumped elements of a branched airway network
+(\path{airway/network.rs}) $\to$ a staggered-grid FDTD simulation of that network at 96\,kHz, driven by a parametric
+glottal-area source and turbulence noise (\path{voice/human_voice.rs}, \path{sources/glottis.rs}). A phonetic planner
+(\path{phonetics/planner.rs}) turns IPA into gestures, and critically damped articulator dynamics
+(\path{control/articulators.rs}) turn gestures into articulator trajectories.
+
+\textbf{Goals of diff-chimera.}
+\begin{enumerate}
+  \item Make the articulator-to-acoustics map differentiable in PyTorch, exactly (no surrogate) where possible.
+  \item Use it to fit articulators to audio: analysis of recorded vowels and, later, voice cloning.
+  \item End goal: a French and English text-to-speech system whose sound comes from the physical simulation
+    (a ``natural hybrid''), with as much of the chain as possible differentiable in torch, so that a learned
+    front end (planner) can be trained through the physics.
+\end{enumerate}
+
+\textbf{What is torch and what is Rust.} The torch code covers the \emph{linearised, frequency-domain} model of the
+airway: for a fixed posture it returns the complex transfer function from a volume-velocity source just above
+the glottis to the radiated flow. The time-domain FDTD voice (nonlinear glottal flow, moving walls, noise,
+articulator dynamics, the planner) stays in Rust and is used as the reference: it renders the training targets
+and acts as the judge of fitted postures. Figure~\ref{fig:overview} shows the split and what has been verified.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+  \tikzset{w/.style={text width=24mm, minimum height=11mm}}
+  % torch lane
+  \node[data, w, text width=19mm] (art) at (0,0) {Articulators\\ \scriptsize 17 values};
+  \node[torch, w] (tg) at (3.25,1.75) {Geometry\\ \scriptsize\texttt{tract.py}, \texttt{geom.py}};
+  \node[torch, w] (te) at (6.5,1.75) {Lumped elements\\ \scriptsize\texttt{elements.py}};
+  \node[torch, w] (th) at (9.75,1.75) {Transfer $H(f)$\\ \scriptsize\texttt{transfer.py}};
+  \node[torch, w] (tf) at (13.0,1.75) {Fitting, encoder,\\ correction net};
+  % rust lane
+  \node[rust, w] (rg) at (3.25,-1.75) {Geometry\\ \scriptsize\texttt{human.rs}};
+  \node[rust, w] (re) at (6.5,-1.75) {Network elements\\ \scriptsize\texttt{network.rs}};
+  \node[rust, w] (rh) at (9.75,-1.75) {Transfer $H(f)$\\ \scriptsize\texttt{frequency.rs}};
+  \node[rust, w] (rf) at (13.0,-1.75) {FDTD voice\\ \scriptsize glottis, noise, 96 kHz};
+  % lanes
+  \begin{scope}[on background layer]
+    \node[lane, fit=(tg)(tf)] (lt) {};
+    \coordinate (lrlow) at ($(re.south)+(0,-0.6)$);
+    \node[lane, fit=(rg)(rf)(lrlow)] (lr) {};
+  \end{scope}
+  \node[lanelab, anchor=south west] at (lt.north west) {PyTorch \texttt{src/diff\_chimera} (differentiable)};
+  \node[lanelab, anchor=north west] at (lr.south west) {Rust: upstream CHIMERA (reference)};
+  % flows
+  \draw[flow] (art.north) |- (tg.west);
+  \draw[flow] (art.south) |- (rg.west);
+  \draw[flow] (tg) -- (te); \draw[flow] (te) -- (th); \draw[flow] (th) -- (tf);
+  \draw[flow] (rg) -- (re); \draw[flow] (re) -- (rh);
+  \draw[flow] ($(re.south)+(0.5,0)$) -- ++(0,-0.4) -| node[lab, pos=0.27, above]{same network, time domain} ($(rf.south)+(-0.4,0)$);
+  \draw[flow] (rf) -- node[lab, right, align=left]{targets,\\ judge\\ (audio)} (tf);
+  % verification links
+  \foreach \t/\r/\txt in {tg/rg/{areas $\le\!10^{-13}$\,cm$^2$}, te/re/{elements exact\\(rtol $10^{-12}$)}, th/rh/{$|H|$ $<\!10^{-10}$\,dB}} {
+    \draw[<->, okc, line width=0.7pt, dashed] (\t.south) -- (\r.north)
+      node[midway, fill=white, lab, text=okc, inner sep=2pt] {\ok\ \txt};
+  }
+\end{tikzpicture}
+\caption{System overview. The articulator-to-$H(f)$ chain exists twice: in Rust (upstream, the reference) and
+in PyTorch (this repository). Green links: quantities checked against the Rust code on 300 random postures
+(\S\ref{sec:verify}). The FDTD voice simulates the same network in the time domain; its audio is the
+training target of the correction and encoder nets and the judge of fitted postures. The planned torch
+renderer that replaces the FDTD for training is in Figure~\ref{fig:renderer}.}
+\label{fig:overview}
+\end{figure}
+
+\begin{table}[t]
+\centering\small
+\caption{Component status. ``Verified'' means checked numerically against the Rust implementation.}
+\label{tab:status}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.6cm} >{\raggedright\arraybackslash}p{4.6cm} L@{}}
+\toprule
+Component & Code & Status \\
+\midrule
+Transfer function & \path{transfer.py} & Done, verified: max error $7.0\times10^{-11}$\,dB (300 postures $\times$ 360 frequencies) \\
+Area $\to$ elements & \path{elements.py} & Done, verified in hard mode (rtol $10^{-12}$); soft mode for gradients \\
+Articulators $\to$ areas & \path{geom.py}, \path{tract.py} & Done, verified: tube areas within $6.6\times10^{-14}$\,cm$^2$ \\
+End-to-end vowel model & \path{model.py} & Done, verified: max error $3.9\times10^{-11}$\,dB on 300 postures \\
+Harmonic fitting & \path{harmonics.py}, \path{fitting.py} & Done \\
+Correction net & \path{correction.py} & Done (8 articulators, velum included) \\
+Inversion encoder & \path{inversion.py} & Done \\
+Interfaces & \path{app/}, \path{patches/0002-fit-mode.patch} & Done (development tools) \\
+TTS experiments & \path{scripts/tts_*.py}, \path{realism_metrics.py} & Done (rule-based engine, no learning) \\
+Paired speech dataset & \path{gen_dataset.py}, \path{dump_speech.rs} & Generated: 8000 utterances (Table~\ref{tab:ds}) \\
+GeomNet surrogate & \path{geomnet.py}, \path{train_geomnet.py} & Done, validated: $|H|$ within 0.26\,dB on average (Table~\ref{tab:rval}) \\
+Differentiable renderer & \path{renderer.py}, \path{calibrate_renderer.py} & Done, calibrated against the FDTD voice (Table~\ref{tab:rval}) \\
+Neural planner, stage A (distillation) & \path{planner.py}, \path{train_planner.py} & Done \\
+Neural planner, stage B (end to end) & \path{train_stageB.py}, \path{eval_tts.py} & \inprog\ see \S\ref{sec:stageB} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Repository layout}
+\begin{table}[h]
+\centering\small
+\caption{Where things are. Python modules are in \texttt{src/diff\_chimera/}; scripts are run from the repository root.}
+\label{tab:layout}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Path & Role \\
+\midrule
+\path{transfer.py} & Port of \path{frequency.rs::transfer_function}: tree elimination, batched, real or complex output \\
+\path{elements.py} & Port of \path{AirwayNetwork::linear_elements()}: areas, lengths $\to$ $L, R, C$, walls, radiation \\
+\path{geom.py}, \path{tract.py} & Port of \path{anatomy/geom.rs} and \path{human.rs} (outlines, ray grid, contact, area laws, resampling) \\
+\path{model.py} & \code{ChimeraVowel}: articulators $\to$ $|H(f)|$ for the male body \\
+\path{harmonics.py}, \path{fitting.py} & Harmonic analysis, source-filter prediction, closed-form gain/tilt, Adam fitting \\
+\path{correction.py}, \path{inversion.py} & Learned dB correction; multi-head inversion encoder \\
+\path{geomnet.py}, \path{renderer.py} & Geometry surrogate; differentiable renderer (controls $\to$ audio) \\
+\path{planner.py} & Neural planner: segments $\to$ durations and 22 control tracks \\
+\path{app/} & Fit server and a small control page (\code{python -m diff\_chimera.app}) \\
+\path{exporter/} & Rust crate depending on the upstream clone: reference dumps and rendering binaries (Table~\ref{tab:bins}) \\
+\path{patches/} & \path{0001-linear-inputs.patch} (one accessor), \path{0002-fit-mode.patch} (Fit mode in the upstream UI) \\
+\path{scripts/} & Data generation, training, evaluation and TTS experiments \\
+\path{tests/} & \path{test_transfer.py}, \path{test_tract.py}: comparison with \path{data/ref.json} \\
+\path{data/} & Git-ignored: reference dumps, renders, trained nets, corpora, results \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[h]
+\centering\small
+\caption{Rust binaries of \texttt{exporter/} (built with \code{cargo build -{}-release} in \texttt{exporter/}).}
+\label{tab:bins}
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Binary & What it does \\
+\midrule
+\code{chimera-export} (\path{main.rs}) & \code{<n> <seed> <out.json>}: random postures $\to$ areas, linear elements, inputs of \code{linear\_elements()}, geometry frame and Rust $|H|$ on 360 log-spaced frequencies (60\,Hz--8\,kHz). Ground truth for the tests. \\
+\code{render\_vowel} & Steady vowels with the full FDTD voice at given articulators and $f_0$ (no vibrato, no drift); float32, 48\,kHz. \\
+\code{speak} & IPA $\to$ planner $\to$ FDTD audio, with the planner knobs exposed (rate, duration scales, accent, $f_0$, nasal ports, per-vowel target offsets, articulator speed, seeded jitter); \code{-{}-list-segments} prints the planned segments. \\
+\code{dump\_speech} & Like \code{speak}, and every 10\,ms dumps the commanded control blend, realized articulators, glottis state and geometry. \\
+\code{geom\_batch} & Exact geometry in bulk: $[N,17]$ articulators $\to$ 36 areas, 36 minima, 2 lengths, velum port. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+\path{exporter/src/lib.rs} holds the planning code shared by \code{speak} and \code{dump\_speech}. It plans each
+``/''-separated utterance (0.35\,s pauses), optionally plans once at the natural rate to read segment durations
+and rescale them, and edits gesture targets (nasal-vowel port, which the planner sets to exactly 0.3; nasal-consonant
+port; per-vowel articulator offsets; seeded Gaussian jitter on durations and targets).
+
+% ======================================================================================
+\section{The CHIMERA voice in brief}\label{sec:chimera}
+
+\textbf{Units.} The code uses CGS units throughout: lengths in cm, areas in cm$^2$, pressure in dyn/cm$^2$, flow in
+cm$^3$/s, $\rho = 1.14\times10^{-3}$\,g/cm$^3$, $c = 35\,000$\,cm/s, $\mu = 1.86\times10^{-4}$\,poise.
+
+\textbf{Articulators.} A posture is 17 numbers (Table~\ref{tab:artic}), in the engine's \code{ArticKey} order.
+Each articulator follows its target as a critically damped second-order system,
+$\ddot x = \omega^2(T - x) - 2\omega\dot x$ with $\omega = 2\pi\,\mathit{hz}$, integrated by semi-implicit Euler at
+the control rate (750\,Hz). Fitting uses only the 8 articulators marked in the last column, each mapped to $[0,1]$
+over its fit range; the others stay at the neutral posture.
+
+\begin{table}[h]
+\centering\small
+\caption{Articulators (\texttt{anatomy/human.rs}, ranges and natural frequencies from \texttt{control/articulators.rs}).
+Fit range: the box used by \texttt{fitting.py} (\code{FREE}, \code{LO}, \code{HI}).}
+\label{tab:artic}
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}l L r r r r@{}}
+\toprule
+Key & Meaning & Range & Neutral & Hz & Fit range \\
+\midrule
+\code{jaw} & jaw opening at the incisors (cm) & $-0.1$\,..\,2.6 & 0.6 & 10 & 0\,..\,2 \\
+\code{tb\_x} & tongue body centre, horizontal (cm, head frame) & 1.0\,..\,4.8 & 2.9 & 12 & 1.8\,..\,4.2 \\
+\code{tb\_y} & tongue body centre, vertical (cm) & 4.8\,..\,9.2 & 6.85 & 12 & 5.8\,..\,8.0 \\
+\code{tt\_x}, \code{tt\_y} & tongue tip (cm); follows jaw and body when free & 3.5\,..\,8.0, 5.0\,..\,10.8 & 6.45, 7.3 & 13 & -- \\
+\code{tt\_curl} & retroflex curl & 0\,..\,1 & 0 & 9 & -- \\
+\code{root} & tongue root advance (+) / retraction (cm) & $-1$\,..\,1 & 0 & 9 & $-0.8$\,..\,0.8 \\
+\code{lip\_ap} & lip aperture (cm; negative = compressed) & $-0.4$\,..\,2.4 & 0.7 & 11 & 0.2\,..\,1.8 \\
+\code{lip\_prot} & lip protrusion (cm) & $-0.2$\,..\,1.5 & 0.2 & 11 & 0\,..\,1.2 \\
+\code{lip\_width} & lip spreading, 0 rounded .. 1 spread & 0\,..\,1 & 0.5 & 11 & -- \\
+\code{labiodental} & lower lip to upper teeth & 0\,..\,1 & 0 & 10 & -- \\
+\code{velum} & velopharyngeal port area (cm$^2$) & $-0.25$\,..\,1.4 & $-0.15$ & 12 & $-0.15$\,..\,1.0 \\
+\code{larynx} & larynx height offset (cm, + raised) & $-1.6$\,..\,1.6 & 0 & 8 & $-0.5$\,..\,0.5 \\
+\code{epilarynx} & epilaryngeal narrowing (twang) & 0\,..\,1 & 0 & 6 & -- \\
+\code{ventricular} & ventricular-fold narrowing & 0\,..\,1 & 0 & 6 & -- \\
+\code{lateral} & lateral channel opening (/l/) & 0\,..\,1 & 0 & 10 & -- \\
+\code{dorsum} & tongue dorsum depression between closures (clicks) & 0\,..\,1 & 0 & 9 & -- \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\textbf{Geometry and area function.} \path{human.rs} builds the mid-sagittal outlines (pharynx wall, palate, velum,
+lips, jaw-rotated lower teeth and tongue from Bézier and Catmull--Rom curves), casts rays across the tract on a
+grid, measures the mid-sagittal distance $d$ along each ray, applies contact models (tongue against the roof,
+lip contact), and converts distances to areas with power laws $A = \alpha d^{\beta}$ whose coefficients differ by
+region (pharynx $2.0\,d^{1.4}$, oral $2.6\,d^{1.4}$, front $2.0\,d^{1.4}$, ahead of the teeth $1.6\,d^{1.4}$, with
+the lip opening blended toward an ellipse $\tfrac{\pi}{4} d\,w_\text{lip}$). The grid is resampled into two uniform
+tubes, pharynx and oral, of 18 sections each, using harmonic means of the area within each section (plus each
+section's minimum, used for constrictions). The velum port area is analytic: $\max(0,\text{velum})\cdot s^2$ with
+$s$ the body scale.
+
+\textbf{Airway network.} For the male body the network has 76 nodes and 75 branches (Table~\ref{tab:net}).
+Nodes carry pressure and a compliance; branches carry volume velocity through a series inertance and
+resistance. Branches are either tube segments between neighbouring sections or ``ports'' with their own length
+and area (lung port, glottis, velum, sinus neck). Every tube node has a yielding wall (mass--spring--damper per unit
+area times wall area); the lips and nostrils carry a Flanagan radiation load; pharynx and oral nodes also radiate
+a fraction (0.25) of their wall motion through the skin.
+
+\begin{table}[h]
+\centering\small
+\caption{Network of the male body as dumped in \texttt{data/ref.json} (node indices used in Figure~\ref{fig:tree}).}
+\label{tab:net}
+\begin{tabular}{@{}l l l@{}}
+\toprule
+Part & Nodes & Notes \\
+\midrule
+Lungs & 74 & fixed-pressure node, lung port to the trachea \\
+Trachea & 0--12 & glottis port (12\,$\to$\,13) is cut in the linear analysis \\
+Pharynx & 13--30 & 18 sections from \code{tract.py}; node 13 is the injection point \\
+Oral cavity & 31--48 & 18 sections; lip radiation at node 48 \\
+Nasal cavity & 49--70 & velum port (30\,$\to$\,49); nostril radiation at node 70 \\
+Piriform fossa & 71--73 & side branch from pharynx node 18 \\
+Maxillary sinus & 75 & Helmholtz cavity, port from nasal node 59 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{FDTD voice.} In the time domain, branches update their flow from the pressure difference (with
+Borda--Carnot kinetic losses) and nodes update their pressure from the net flow, leapfrog on a staggered grid.
+The glottis is a time-varying port whose area comes from a parametric pulse; the flow through it follows from
+the network (Bernoulli plus inertance), and voicing is gated by transglottal pressure and abduction. Output is
+the time derivative of the radiated flow, at 48\,kHz after a 2$\times$ oversampled simulation.

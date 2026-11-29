@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CHIMERA · differentiable vowel model</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg: #0d1317; --panel: #141c22; --line: #25323b; --text: #d7e0e5; --muted: #7f8e98;
+    --accent: #4fd1c5; --warm: #f0a35e; --bad: #e5736b;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.4 system-ui, sans-serif; }
+  header { display: flex; align-items: baseline; gap: 14px; padding: 14px 20px; border-bottom: 1px solid var(--line); }
+  header h1 { font: 600 15px var(--mono); letter-spacing: .08em; margin: 0; }
+  header span { color: var(--muted); font-size: 12px; }
+  main { display: grid; grid-template-columns: 300px minmax(420px, 1fr) minmax(380px, 1fr); gap: 16px; padding: 16px 20px; }
+  @media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 12px 14px; }
+  h2 { font: 600 11px var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--muted); margin: 0 0 10px; }
+  .col { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+  .row { display: grid; grid-template-columns: 92px 1fr 46px; align-items: center; gap: 8px; margin: 6px 0; }
+  .row label { font: 12px var(--mono); color: var(--muted); }
+  .row output { font: 12px var(--mono); text-align: right; }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  button { background: transparent; color: var(--text); border: 1px solid var(--line); border-radius: 4px; padding: 6px 12px; font: 12px var(--mono); cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); color: #05221f; border-color: var(--accent); font-weight: 600; }
+  button:disabled { opacity: .45; cursor: default; }
+  .btns { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  details summary { cursor: pointer; font: 11px var(--mono); color: var(--muted); letter-spacing: .08em; text-transform: uppercase; margin: 10px 0 2px; }
+  canvas { width: 100%; display: block; max-width: 100%; }
+  .readout { display: flex; gap: 18px; flex-wrap: wrap; font: 12px var(--mono); color: var(--muted); margin-top: 8px; }
+  .readout b { color: var(--text); font-weight: 600; }
+  .fitrow { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 6px 0; font: 12px var(--mono); color: var(--muted); }
+  .fitrow input[type=number] { width: 70px; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 4px; padding: 4px 6px; font: 12px var(--mono); }
+  .fitrow input[type=file] { font: 12px var(--mono); max-width: 100%; }
+  #fitstatus { font: 12px var(--mono); margin-top: 8px; min-height: 18px; }
+  #fitstatus.err { color: var(--bad); }
+</style>
+</head>
+<body>
+<header>
+  <h1>CHIMERA / TORCH</h1>
+  <span>differentiable vowel model · articulators → tract → |H(f)| (linearised airway, matches the Rust reference)</span>
+</header>
+<main>
+  <div class="col">
+    <section>
+      <h2>Articulators</h2>
+      <div id="sl-main"></div>
+      <details><summary>More controls (not fitted)</summary><div id="sl-extra"></div></details>
+      <div class="row" style="margin-top:12px"><label>f0 (audio)</label><input id="f0" type="range" min="80" max="220" step="1" value="110"><output id="f0v">110</output></div>
+      <div class="btns">
+        <button class="primary" id="play">▶ Play (FDTD)</button>
+        <button id="reset">Neutral</button>
+        <button id="rand">Random</button>
+      </div>
+      <div class="fitrow" style="margin-top:8px"><label><input type="checkbox" id="anim" checked> animate vibration</label><label><input type="checkbox" id="loop"> loop sound</label></div>
+      <div id="playstatus" class="readout"></div>
+    </section>
+    <section>
+      <h2>Read text aloud</h2>
+      <textarea id="said" rows="3" style="width:100%;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:4px;padding:6px;font:13px system-ui">Hello. Can you hear me?</textarea>
+      <div class="fitrow"><label>voice</label><select id="sbody" style="background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:4px;padding:4px"><option>male</option><option>female</option><option>child</option></select></div>
+      <div class="btns"><button class="primary" id="speak">🗣 Read aloud</button></div>
+      <div id="sayinfo" class="readout"></div>
+    </section>
+    <section>
+      <h2>Fit a recording</h2>
+      <div class="fitrow"><input type="file" id="file" accept="audio/*,video/*"></div>
+      <div class="fitrow">
+        <label>time (s)</label><input type="number" id="ft" value="1.0" step="0.05" min="0">
+        <label>steps</label><input type="number" id="fsteps" value="150" min="20" max="400">
+        <label>restarts</label><input type="number" id="frest" value="4" min="1" max="6">
+      </div>
+      <div class="btns"><button class="primary" id="fit" disabled>Fit vowel at t</button></div>
+      <div id="fitstatus"></div>
+      <canvas id="cfit" height="170" style="margin-top:8px;display:none"></canvas>
+    </section>
+  </div>
+
+  <div class="col">
+    <section>
+      <h2>Midsagittal tract</h2>
+      <canvas id="ctract" height="560"></canvas>
+      <div class="readout" id="tractinfo"></div>
+    </section>
+  </div>
+
+  <div class="col">
+    <section>
+      <h2>Transfer function |H(f)|</h2>
+      <canvas id="ch" height="250"></canvas>
+      <div class="readout" id="formants"></div>
+    </section>
+    <section>
+      <h2>Area function</h2>
+      <canvas id="carea" height="200"></canvas>
+      <div class="readout" id="areainfo"></div>
+    </section>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const C = { bg: '#0d1317', line: '#25323b', text: '#d7e0e5', muted: '#7f8e98', accent: '#4fd1c5', warm: '#f0a35e' };
+let info = null, artic = {}, inflight = false, pending = false, last = null, fitResult = null;
+const MAIN = ['jaw', 'tb_x', 'tb_y', 'root', 'lip_ap', 'lip_prot', 'larynx'];
+const LABEL = { jaw: 'jaw', tb_x: 'tongue x', tb_y: 'tongue y', root: 'tongue root', lip_ap: 'lip open', lip_prot: 'lip protr.', larynx: 'larynx',
+  tt_x: 'tip x', tt_y: 'tip y', tt_curl: 'tip curl', lip_width: 'lip width', velum: 'velum', labiodental: 'labiodent.', lateral: 'lateral', dorsum: 'dorsum', epilarynx: 'epilarynx', ventricular: 'ventric.' };
+
+function makeSlider(parent, key) {
+  const [lo, hi] = info.ranges[key];
+  const row = document.createElement('div'); row.className = 'row';
+  row.innerHTML = `<label>${LABEL[key] || key}</label><input type="range" min="${lo}" max="${hi}" step="${(hi - lo) / 400}" value="${artic[key]}"><output></output>`;
+  const inp = row.querySelector('input'), out = row.querySelector('output');
+  const show = () => (out.textContent = (+artic[key]).toFixed(2));
+  inp.addEventListener('input', () => { artic[key] = +inp.value; show(); request(); });
+  row.set = (v) => { artic[key] = v; inp.value = v; show(); };
+  show(); parent.appendChild(row); sliders[key] = row;
+}
+const sliders = {};
+
+async function request() {
+  if (inflight) { pending = true; return; }
+  inflight = true;
+  try {
+    const r = await fetch('/api/frame', { method: 'POST', body: JSON.stringify({ artic }) });
+    const j = await r.json(); if (!j.error) { last = j; drawAll(); }
+  } catch (e) { console.error(e); } finally { inflight = false; if (pending) { pending = false; request(); } }
+}
+
+// ---------- canvas helpers
+function setup(canvas) {
+  const dpr = window.devicePixelRatio || 1, w = canvas.clientWidth, h = +(canvas.dataset.h || (canvas.dataset.h = canvas.getAttribute('height')));
+  canvas.width = w * dpr; canvas.height = h * dpr; canvas.style.height = h + 'px';
+  const g = canvas.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
+  return { g, w, h };
+}
+function ramp(t) { // area (0..1) -> dark teal .. light teal
+  t = Math.max(0, Math.min(1, t)); const l = 18 + 52 * t;
+  return `hsl(172 ${40 + 30 * t}% ${l}%)`;
+}
+
+let view = null, drag = null;
+function drawTract() {
+  const { g, w, h } = setup($('ctract'));
+  if (!last) return;
+  const L = last, x0 = -2.4, x1 = 9.2, y0 = -2.2, y1 = 12.0, s = Math.min(w / (x1 - x0), h / (y1 - y0));
+  const ox = (w - s * (x1 - x0)) / 2, oy = (h - s * (y1 - y0)) / 2;
+  const X = (x) => ox + (x - x0) * s, Y = (y) => h - oy - (y - y0) * s;
+  const rot = (p) => { const c = Math.cos(L.jaw_phi), sn = Math.sin(L.jaw_phi), dx = p[0] - L.jaw_pivot[0], dy = p[1] - L.jaw_pivot[1];
+    return [L.jaw_pivot[0] + dx * c - dy * sn, L.jaw_pivot[1] + dx * sn + dy * c]; };
+  const path = (pts, close) => { g.beginPath(); pts.forEach((p, i) => (i ? g.lineTo(X(p[0]), Y(p[1])) : g.moveTo(X(p[0]), Y(p[1])))); if (close) g.closePath(); };
+  const SKIN = '#3a2f33', FLESH = '#c98b8b', TONGUE = '#d9777f', TEETH = '#f1ece0';
+  const outer = L.outer, inner = L.inner;
+  // airway: wall + palate above, tongue + lower lip below
+  const iw = outer.findIndex((p) => p[1] >= L.inner[0][1]);
+  const airway = outer.slice(Math.max(iw, 0)).concat(inner.slice().reverse());
+  path(airway, true); g.fillStyle = '#0b1013'; g.fill();
+  // area-coloured slices of the airway
+  const gi = L.ray_inner, go = L.ray_outer, area = L.area;
+  for (let i = 0; i + 1 < gi.length; i++) {
+    const a = (area[i] + area[i + 1]) / 2;
+    g.fillStyle = a < 0.02 ? '#0b1013' : ramp(Math.sqrt(a / 6));
+    g.beginPath(); g.moveTo(X(gi[i][0]), Y(gi[i][1])); g.lineTo(X(go[i][0]), Y(go[i][1]));
+    g.lineTo(X(go[i + 1][0]), Y(go[i + 1][1])); g.lineTo(X(gi[i + 1][0]), Y(gi[i + 1][1])); g.closePath(); g.fill();
+    if (anim.amp > 0.01 && a >= 0.02) { const pr = Math.cos(Math.PI * (L.s[i] - L.s[0]) / (2 * (L.length - L.s[0]))) * Math.sin(anim.phase);
+      g.fillStyle = pr > 0 ? `rgba(255,255,255,${(pr * 0.35 * anim.amp).toFixed(3)})` : `rgba(0,0,0,${(-pr * 0.4 * anim.amp).toFixed(3)})`; g.fill(); }
+  }
+  // tongue / floor of mouth / chin: everything below the inner contour
+  const chin = rot([L.ll_edge[0] - 0.5, L.ll_edge[1] - 1.9]), neck = rot([3.4, 2.6]);
+  const tissue = inner.concat([chin, neck, [1.9, -1.5], [0.3, -1.5]]);
+  path(tissue, true); g.fillStyle = TONGUE; g.fill();
+  // jaw: a darker band under the tongue, hinged on the condyle
+  path([rot([L.ll_edge[0] - 0.2, L.ll_edge[1] - 0.45]), chin, neck, rot([4.2, 3.6]), rot([6.0, 5.4])], true); g.fillStyle = FLESH; g.fill();
+  g.lineJoin = 'round'; g.lineCap = 'round';
+  path(inner, false); g.strokeStyle = '#f0a9a9'; g.lineWidth = 2; g.stroke();
+  // soft palate and hard palate / wall
+  path(outer, false); g.strokeStyle = '#a9b6bf'; g.lineWidth = 2.4; g.stroke();
+  path(L.vel_oral, false); g.strokeStyle = '#e0a0a0'; g.lineWidth = 3; g.stroke();
+  // teeth
+  path(L.lower_teeth, false); g.strokeStyle = TEETH; g.lineWidth = 4; g.stroke();
+  const inc = L.palate[L.palate.length - 1];
+  path([[inc[0], inc[1] + 0.1], [inc[0] + 0.05, inc[1] - 0.9]], false); g.strokeStyle = TEETH; g.lineWidth = 4; g.stroke();
+  // lips
+  path(L.upper_lip, false); g.strokeStyle = '#e07b86'; g.lineWidth = 7; g.stroke();
+  path(L.lower_lip, false); g.strokeStyle = '#e07b86'; g.lineWidth = 7; g.stroke();
+  drawFlow(g, X, Y, L, s);
+  // glottis + labels
+  g.fillStyle = C.warm; g.beginPath(); g.arc(X(L.glottis[0]), Y(L.glottis[1]), 4, 0, 7); g.fill();
+  g.fillStyle = C.muted; g.font = '11px ui-monospace, monospace';
+  g.fillText('glottis', X(L.glottis[0]) + 8, Y(L.glottis[1]) + 4);
+  g.fillText('1 cm', X(-2.0) + 22, Y(-1.8) - 2);
+  g.strokeStyle = C.muted; g.lineWidth = 2; g.beginPath(); g.moveTo(X(-2.0), Y(-1.8)); g.lineTo(X(-1.0), Y(-1.8)); g.stroke();
+  // drag handles (tongue body, tongue tip, jaw, lips) in canvas pixels
+  const lipMid = [(L.ul_edge[0] + L.ll_edge[0]) / 2 + 0.25, (L.ul_edge[1] + L.ll_edge[1]) / 2];
+  const hs = [
+    { id: 'tongue', p: L.b, col: '#4fd1c5', tip: 'drag: tongue body' },
+    { id: 'tip', p: L.tip, col: '#f0a35e', tip: 'drag: tongue tip' },
+    { id: 'jaw', p: chin, col: '#e5736b', tip: 'drag down: open jaw' },
+    { id: 'lips', p: lipMid, col: '#f08fb0', tip: 'drag: lip opening / protrusion' },
+  ].map((o) => ({ ...o, x: X(o.p[0]), y: Y(o.p[1]) }));
+  view = { hs, s };
+  hs.forEach((o) => { g.fillStyle = o.col; g.globalAlpha = drag && drag.id === o.id ? 1 : .85; g.strokeStyle = '#05100f'; g.lineWidth = 1.5;
+    g.beginPath(); g.arc(o.x, o.y, 7, 0, 7); g.fill(); g.stroke(); g.globalAlpha = 1; });
+  $('tractinfo').innerHTML = `<span>tract length <b>${L.length.toFixed(1)} cm</b></span><span>lip area <b>${L.lip_area.toFixed(2)} cm²</b></span><span>velum port <b>${L.velum_port.toFixed(2)} cm²</b></span><span style="color:var(--muted)">drag the coloured handles</span>`;
+}
+
+// ---------- drag handles on the tract
+const clampTo = (k, v) => Math.max(info.ranges[k][0], Math.min(info.ranges[k][1], v));
+function hit(e) {
+  if (!view) return null; const r = $('ctract').getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+  let best = null, bd = 16 * 16; view.hs.forEach((o) => { const d = (o.x - x) ** 2 + (o.y - y) ** 2; if (d < bd) { bd = d; best = o; } });
+  return best;
+}
+(() => {
+  const c = $('ctract');
+  c.style.touchAction = 'none';
+  c.addEventListener('pointerdown', (e) => { const o = hit(e); if (!o) return; c.setPointerCapture(e.pointerId);
+    drag = { id: o.id, x: e.clientX, y: e.clientY, a0: { ...artic } }; drawTract(); });
+  c.addEventListener('pointermove', (e) => {
+    if (!drag) { const o = hit(e); c.style.cursor = o ? 'grab' : 'default'; c.title = o ? o.tip : ''; return; }
+    const dx = (e.clientX - drag.x) / view.s, dy = -(e.clientY - drag.y) / view.s, a0 = drag.a0, v = {};
+    if (drag.id === 'tongue') { v.tb_x = clampTo('tb_x', a0.tb_x + dx); v.tb_y = clampTo('tb_y', a0.tb_y + dy); }
+    else if (drag.id === 'tip') { v.tt_x = clampTo('tt_x', a0.tt_x + dx); v.tt_y = clampTo('tt_y', a0.tt_y + dy); }
+    else if (drag.id === 'jaw') { v.jaw = clampTo('jaw', a0.jaw - dy); }
+    else if (drag.id === 'lips') { v.lip_ap = clampTo('lip_ap', a0.lip_ap - dy); v.lip_prot = clampTo('lip_prot', a0.lip_prot + dx); }
+    setArtic(v);
+  });
+  const end = () => { drag = null; drawTract(); };
+  c.addEventListener('pointerup', end); c.addEventListener('pointercancel', end);
+})();
+
+function axes(g, w, h, m, xlab, ylab) {
+  g.fillStyle = C.muted; g.font = '10px ui-monospace, monospace'; g.strokeStyle = C.line; g.lineWidth = 1;
+  g.strokeRect(m.l, m.t, w - m.l - m.r, h - m.t - m.b);
+  g.fillText(xlab, w - m.r - g.measureText(xlab).width, h - 4); g.save(); g.translate(9, h / 2 + g.measureText(ylab).width / 2); g.rotate(-Math.PI / 2); g.fillText(ylab, 0, 0); g.restore();
+}
+
+function drawH() {
+  const { g, w, h } = setup($('ch'));
+  if (!last) return;
+  const m = { l: 44, r: 10, t: 10, b: 22 }, f = info.freqs, db = last.db;
+  const fmin = 60, fmax = 5000;
+  const idx = f.map((v, i) => i).filter((i) => f[i] >= fmin && f[i] <= fmax);
+  let hi = Math.max(...idx.map((i) => db[i])); hi = Math.ceil((hi + 3) / 10) * 10; const lo = hi - 60;
+  const X = (v) => m.l + (Math.log(v / fmin) / Math.log(fmax / fmin)) * (w - m.l - m.r);
+  const Y = (v) => m.t + ((hi - v) / (hi - lo)) * (h - m.t - m.b);
+  axes(g, w, h, m, 'Hz', 'dB');
+  g.fillStyle = C.muted; g.font = '10px ui-monospace, monospace';
+  [100, 200, 500, 1000, 2000, 4000].forEach((v) => { g.strokeStyle = C.line; g.beginPath(); g.moveTo(X(v), m.t); g.lineTo(X(v), h - m.b); g.stroke(); g.fillText(v >= 1000 ? v / 1000 + 'k' : v, X(v) - 8, h - 9); });
+  for (let v = lo + 10; v < hi; v += 10) { g.strokeStyle = C.line; g.beginPath(); g.moveTo(m.l, Y(v)); g.lineTo(w - m.r, Y(v)); g.stroke(); g.fillText(v, 16, Y(v) + 3); }
+  g.strokeStyle = C.accent; g.lineWidth = 2; g.beginPath();
+  idx.forEach((i, k) => (k ? g.lineTo(X(f[i]), Y(db[i])) : g.moveTo(X(f[i]), Y(db[i])))); g.stroke();
+  g.fillStyle = C.warm;
+  last.formants.slice(0, 4).forEach((v, k) => { g.beginPath(); g.moveTo(X(v), m.t); g.lineTo(X(v), m.t + 8); g.strokeStyle = C.warm; g.stroke(); g.fillText('F' + (k + 1), X(v) + 3, m.t + 18); });
+  $('formants').innerHTML = last.formants.slice(0, 4).map((v, k) => `<span>F${k + 1} <b>${v} Hz</b></span>`).join('');
+}
+
+function drawArea() {
+  const { g, w, h } = setup($('carea'));
+  if (!last) return;
+  const m = { l: 44, r: 10, t: 10, b: 22 }, s = last.s, a = last.area;
+  const smax = s[s.length - 1] * 1.02, amax = Math.max(6, ...a) * 1.05;
+  const X = (v) => m.l + (v / smax) * (w - m.l - m.r), Y = (v) => m.t + (1 - v / amax) * (h - m.t - m.b);
+  axes(g, w, h, m, 'cm from glottis', 'cm²');
+  g.fillStyle = C.muted; g.font = '10px ui-monospace, monospace';
+  for (let v = 0; v <= amax; v += 2) { g.strokeStyle = C.line; g.beginPath(); g.moveTo(m.l, Y(v)); g.lineTo(w - m.r, Y(v)); g.stroke(); g.fillText(v, 20, Y(v) + 3); }
+  g.strokeStyle = C.accent; g.lineWidth = 2; g.fillStyle = 'rgba(79,209,197,.15)'; g.beginPath(); g.moveTo(X(s[0]), Y(0));
+  s.forEach((v, i) => g.lineTo(X(v), Y(a[i]))); g.lineTo(X(s[s.length - 1]), Y(0)); g.fill(); g.beginPath();
+  s.forEach((v, i) => (i ? g.lineTo(X(v), Y(a[i])) : g.moveTo(X(v), Y(a[i])))); g.stroke();
+  const mn = Math.min(...a);
+  $('areainfo').innerHTML = `<span>narrowest <b>${mn.toFixed(2)} cm²</b></span><span>widest <b>${Math.max(...a).toFixed(1)} cm²</b></span>`;
+}
+
+function drawFit() {
+  const c = $('cfit'); if (!fitResult) { c.style.display = 'none'; return; }
+  c.style.display = 'block';
+  const { g, w, h } = setup(c), r = fitResult, m = { l: 34, r: 10, t: 10, b: 22 };
+  const all = r.measured.concat(r.fitted), lo = Math.min(...all) - 3, hi = Math.max(...all) + 3, fm = r.freqs[r.freqs.length - 1] * 1.02;
+  const X = (v) => m.l + (v / fm) * (w - m.l - m.r), Y = (v) => m.t + ((hi - v) / (hi - lo)) * (h - m.t - m.b);
+  axes(g, w, h, m, 'Hz', 'dB (centred)');
+  g.strokeStyle = C.accent; g.lineWidth = 2; g.beginPath(); r.freqs.forEach((f, i) => (i ? g.lineTo(X(f), Y(r.fitted[i])) : g.moveTo(X(f), Y(r.fitted[i])))); g.stroke();
+  g.fillStyle = C.warm; r.freqs.forEach((f, i) => { g.beginPath(); g.arc(X(f), Y(r.measured[i]), 3, 0, 7); g.fill(); });
+  g.fillStyle = C.muted; g.font = '10px ui-monospace, monospace'; g.fillText('● recording   — fit', m.l + 8, m.t + 12);
+}
+
+// ---------- vibration / airflow animation
+const anim = { phase: 0, amp: 0, parts: [], last: 0, on: true, audio: null, an: null, buf: null, acx: null };
+function drawFlow(g, X, Y, L, sc) {
+  const folds = anim.on || anim.audio;
+  if (!folds) return;
+  const gl = L.glottis, yf = gl[1] + 0.9, xl = -1.07, xr = 0.35;
+  const open = 0.5 * (1 + Math.sin(anim.phase)) * Math.max(anim.amp, 0.05);  // 0..1
+  const gap = 0.04 + 0.42 * open;                                             // half-gap in cm
+  // trachea front wall and the two vocal folds
+  g.strokeStyle = '#a9b6bf'; g.lineWidth = 2.4; g.beginPath(); g.moveTo(X(xr), Y(-1.5)); g.lineTo(X(xr), Y(L.inner[0][1])); g.stroke();
+  const mid = (xl + xr) / 2;
+  [[xl, mid - gap], [xr, mid + gap]].forEach(([wall, tipx]) => {
+    g.fillStyle = '#e0a0a0'; g.strokeStyle = '#7a3b44'; g.lineWidth = 1.2; g.beginPath();
+    g.moveTo(X(wall), Y(yf + 0.28)); g.quadraticCurveTo(X(tipx), Y(yf + 0.22), X(tipx), Y(yf)); g.quadraticCurveTo(X(tipx), Y(yf - 0.22), X(wall), Y(yf - 0.28)); g.closePath(); g.fill(); g.stroke();
+  });
+  // centreline: glottis -> mid of every slice
+  const cl = [[mid, yf]]; for (let i = 0; i < L.ray_inner.length; i++) cl.push([(L.ray_inner[i][0] + L.ray_outer[i][0]) / 2, (L.ray_inner[i][1] + L.ray_outer[i][1]) / 2]);
+  const cum = [0]; for (let i = 1; i < cl.length; i++) cum.push(cum[i - 1] + Math.hypot(cl[i][0] - cl[i - 1][0], cl[i][1] - cl[i - 1][1]));
+  const total = cum[cum.length - 1];
+  const at = (d) => { if (d >= total) { const e = cl[cl.length - 1], q = cl[cl.length - 2], n = Math.hypot(e[0] - q[0], e[1] - q[1]) || 1; const o = d - total;
+      return [e[0] + (e[0] - q[0]) / n * o, e[1] + (e[1] - q[1]) / n * o]; }
+    let i = 1; while (cum[i] < d) i++; const t = (d - cum[i - 1]) / (cum[i] - cum[i - 1] || 1); return [cl[i - 1][0] + (cl[i][0] - cl[i - 1][0]) * t, cl[i - 1][1] + (cl[i][1] - cl[i - 1][1]) * t]; };
+  const areaAt = (d) => { let i = 1; while (i < cum.length - 1 && cum[i] < d) i++; return Math.max(0.3, L.area[Math.min(i - 1, L.area.length - 1)]); };
+  // puffs leave the glottis when the folds open; speed ~ 1/area (continuity)
+  if (open > 0.35 && Math.random() < 0.5 * anim.dt * 60 * Math.max(anim.amp, 0.3)) anim.parts.push({ d: 0, v: (Math.random() - 0.5) * 0.5 });
+  anim.parts.forEach((q) => { q.d += anim.dt * (5 + 10 / areaAt(Math.min(q.d, total))) ; });
+  anim.parts = anim.parts.filter((q) => q.d < total + 2.2);
+  anim.parts.forEach((q) => { const p = at(q.d), out = Math.max(0, q.d - total), fade = out > 0 ? 1 - out / 2.2 : 1;
+    g.fillStyle = `rgba(255,255,255,${(0.75 * fade).toFixed(2)})`; g.beginPath(); g.arc(X(p[0]) , Y(p[1] + q.v * (1 + out)), 1.8 + out, 0, 7); g.fill(); });
+  // sound radiated from the lips
+  const e = L.upper_lip[L.upper_lip.length - 1], f = L.lower_lip[L.lower_lip.length - 1], my = (e[1] + f[1]) / 2;
+  for (let k = 0; k < 3; k++) { const ph = ((anim.phase / (2 * Math.PI)) + k / 3) % 1, r = 0.4 + ph * 2.2;
+    g.strokeStyle = `rgba(79,209,197,${((1 - ph) * 0.55 * Math.min(1, anim.amp * 1.3)).toFixed(2)})`; g.lineWidth = 1.6; g.beginPath(); g.arc(X(e[0] + 0.1), Y(my), r * sc, -1.1, 1.1); g.stroke(); }
+}
+const speech = { meta: null, keys: null, audio: null };
+const snake = (k) => k.replace(/([A-Z])/g, (m) => '_' + m.toLowerCase()).replace(/^_/, '');
+function followSpeech() {
+  const m = speech.meta, a = speech.audio; if (!m || !a || a.paused) return;
+  const i = Math.min(m.artic.length - 1, Math.max(0, Math.round(a.currentTime / m.block_dt))), row = m.artic[i], v = {};
+  speech.keys.forEach((k, j) => { v[k] = row[j]; });
+  for (const k in v) { artic[k] = v[k]; if (sliders[k]) { sliders[k].querySelector('input').value = v[k]; sliders[k].querySelector('output').textContent = v[k].toFixed(2); } }
+  request();
+  const t = a.currentTime, seg = m.segments.find((q) => t >= q.t0 && t < q.t1);
+  $('sayinfo').innerHTML = `<span>phoneme <b>${seg ? seg.ipa : '·'}</b></span><span>${m.ipa}</span><span>f0 <b>${m.f0[i].toFixed(0)} Hz</b></span>`;
+}
+function tick(now) {
+  followSpeech();
+  anim.dt = Math.min(0.05, (now - (anim.last || now)) / 1000); anim.last = now;
+  const f0 = speech.audio && !speech.audio.paused && speech.meta ? speech.meta.f0[Math.min(speech.meta.f0.length - 1, Math.round(speech.audio.currentTime / speech.meta.block_dt))] : +$('f0').value, vis = Math.min(f0, 220) / 28;   // slow motion: f0/28 cycles per second
+  anim.on = $('anim').checked;
+  if (anim.audio && !anim.audio.paused && anim.an) {
+    anim.an.getFloatTimeDomainData(anim.buf); let sum = 0; for (const v of anim.buf) sum += v * v;
+    anim.amp = Math.min(1, Math.sqrt(sum / anim.buf.length) * 4.5);
+  } else anim.amp = anim.on ? 0.65 : 0;
+  if (anim.amp > 0 || anim.parts.length) { anim.phase += anim.dt * vis * 2 * Math.PI; if (last) drawTract(); }
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+function drawAll() { drawTract(); drawH(); drawArea(); drawFit(); }
+window.addEventListener('resize', drawAll);
+
+// ---------- actions
+function setArtic(vals) { for (const k in vals) if (sliders[k]) sliders[k].set(vals[k]); request(); }
+$('reset').onclick = () => setArtic(info.neutral);
+$('rand').onclick = () => { const v = {}; for (const k of MAIN) { const [lo, hi] = info.ranges[k]; v[k] = lo + Math.random() * (hi - lo); } setArtic(v); };
+$('f0').oninput = (e) => ($('f0v').textContent = e.target.value);
+$('play').onclick = async () => {
+  const b = $('play'), st = $('playstatus');
+  if (anim.audio && !anim.audio.paused) { anim.audio.pause(); b.textContent = '▶ Play (FDTD)'; return; }
+  b.disabled = true; st.textContent = 'rendering with the Rust FDTD voice…';
+  try {
+    const r = await fetch('/api/render', { method: 'POST', body: JSON.stringify({ artic, f0: +$('f0').value }) });
+    if (!r.ok) throw new Error((await r.json()).error);
+    const url = URL.createObjectURL(await r.blob()); const a = new Audio(url); a.loop = $('loop').checked;
+    if (!anim.acx) { anim.acx = new AudioContext(); anim.an = anim.acx.createAnalyser(); anim.an.fftSize = 1024; anim.buf = new Float32Array(1024); anim.an.connect(anim.acx.destination); }
+    await anim.acx.resume(); anim.acx.createMediaElementSource(a).connect(anim.an);
+    anim.audio = a; a.onended = a.onpause = () => { b.textContent = '▶ Play (FDTD)'; };
+    await a.play(); b.textContent = '■ Stop'; st.textContent = 'vibration shown ×' + Math.round(28) + ' slower than real time';
+  } catch (e) { st.textContent = String(e.message || e); } finally { b.disabled = false; }
+};
+$('file').onchange = () => { $('fit').disabled = !$('file').files.length; };
+$('fit').onclick = async () => {
+  const f = $('file').files[0], st = $('fitstatus'); if (!f) return;
+  const b = $('fit'); b.disabled = true; st.className = ''; st.textContent = 'fitting… (about ' + Math.round(0.03 * $('fsteps').value * $('frest').value) + ' s)';
+  try {
+    const q = new URLSearchParams({ t: $('ft').value, steps: $('fsteps').value, restarts: $('frest').value });
+    const r = await fetch('/api/fit?' + q, { method: 'POST', body: await f.arrayBuffer() });
+    const j = await r.json(); if (j.error) throw new Error(j.error);
+    fitResult = j; setArtic(j.artic); drawFit();
+    st.textContent = `f0 ${j.f0.toFixed(0)} Hz · rmse ${j.rmse.toFixed(1)} dB · source tilt ${j.tilt.toFixed(1)} dB/oct`;
+  } catch (e) { st.className = 'err'; st.textContent = String(e.message || e); } finally { b.disabled = false; }
+};
+
+(async () => {
+  info = await (await fetch('/api/info')).json(); artic = { ...info.neutral };
+  MAIN.forEach((k) => makeSlider($('sl-main'), k));
+  Object.keys(info.ranges).filter((k) => !MAIN.includes(k)).forEach((k) => makeSlider($('sl-extra'), k));
+  $('speak').onclick = async () => {
+  const b = $('speak'), st = $('sayinfo');
+  if (speech.audio && !speech.audio.paused) { speech.audio.pause(); b.textContent = '🗣 Read aloud'; return; }
+  b.disabled = true; st.textContent = 'synthesising…';
+  try {
+    const r = await fetch('/api/speak', { method: 'POST', body: JSON.stringify({ text: $('said').value, body: $('sbody').value }) });
+    const j = await r.json(); if (j.error) throw new Error(j.error);
+    speech.meta = j; speech.keys = j.keys.map(snake);
+    const a = new Audio('data:audio/wav;base64,' + j.wav);
+    if (!anim.acx) { anim.acx = new AudioContext(); anim.an = anim.acx.createAnalyser(); anim.an.fftSize = 1024; anim.buf = new Float32Array(1024); anim.an.connect(anim.acx.destination); }
+    await anim.acx.resume(); anim.acx.createMediaElementSource(a).connect(anim.an);
+    speech.audio = a; anim.audio = a; a.onended = a.onpause = () => { b.textContent = '🗣 Read aloud'; };
+    await a.play(); b.textContent = '■ Stop';
+  } catch (e) { st.textContent = String(e.message || e); } finally { b.disabled = false; }
+};
+if (!info.can_speak) { $('speak').disabled = true; $('sayinfo').textContent = 'needs: cd exporter && cargo build --release'; }
+if (!info.can_render) { $('play').disabled = true; $('playstatus').textContent = 'audio needs: cd exporter && cargo build --release'; }
+  request();
+})();
+</script>
+</body>
+</html>

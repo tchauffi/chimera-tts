@@ -1,0 +1,40 @@
+[project]
+name = "chimera-tts"
+version = "0.1.0"
+description = "A text-to-speech voice made of physics (a differentiable port of the CHIMERA vocal-tract synthesizer), enhanced by AI"
+readme = "README.md"
+license = "MIT"
+authors = [
+    { name = "Thibaut Chauffier" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "cma>=4.6.0",
+    "espeakng-loader>=0.2.4",
+    "faster-whisper>=1.2.1",
+    "librosa>=1.0.1",
+    "matplotlib>=3.11.2",
+    "phonemizer-fork>=3.3.2",
+    "scikit-learn>=1.9.1",
+    "speechmos>=0.0.1.1",
+    "torch>=2.15.0",
+    "torchaudio>=2.11.1",
+    "torchvision>=0.29.2",
+    "transformers>=5.24.1",
+    "vocos>=0.1.0",
+]
+
+[project.scripts]
+diff-chimera = "diff_chimera:main"
+
+[build-system]
+requires = ["uv_build>=0.11.21,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.uv.build-backend]
+module-name = "diff_chimera"

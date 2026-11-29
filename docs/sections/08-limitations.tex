@@ -1,0 +1,45 @@
+% ======================================================================================
+\section{Limitations, negative results and open questions}\label{sec:limits}
+
+\begin{itemize}
+  \item \textbf{Linear model only.} The torch core is the linearised, frequency-domain network for a fixed posture.
+    It ignores the nonlinear glottal flow, source--tract interaction, moving-wall effects and noise sources of the FDTD
+    voice. The gap to the FDTD voice is about 3.7--3.9\,dB on harmonic envelopes; the correction net reduces it to
+    1.5--2.0\,dB, but only with respect to the FDTD voice, not real speech.
+  \item \textbf{Male body only.} \code{ChimeraVowel} and the dumps use \code{BODY\_MALE}; female and child bodies exist
+    in the engine and in the exporter's planning options but are not ported or tested in torch.
+  \item \textbf{Geometry surrogate.} The exact geometry is not batched; GeomNet replaces it for per-frame use
+    (0.26\,dB mean $|H|$ error), but 16\% of true closures come out slightly open (above 0.01\,cm$^2$), which
+    softens stops.
+  \item \textbf{Ill-posed inversion.} Several articulators (jaw, tongue root, lip protrusion) are poorly determined
+    by harmonic levels. Priors, restarts and the multi-head encoder mitigate but do not remove this. One synthetic
+    target (h10) fails for every method, cause unknown.
+  \item \textbf{Real speech.} On one public recording, fitted postures reproduce the harmonic envelopes to
+    4.9--5.3\,dB on average; the two worst segments stay at 5.9--7.4\,dB depending on the method. There is no
+    articulatory ground truth, and
+    the open-velum/nasal-sound agreement is suggestive only. Only steady voiced segments are handled.
+  \item \textbf{Channel EQ.} Modelling the recording channel with smooth EQ shapes gave no consistent benefit.
+  \item \textbf{French TTS.} The rule-based engine is far from intelligible in French (WER about 50\% with Whisper
+    small at default timing, against a 10\% real-speech floor). Slowing down helps; nasal port size, real-speech
+    durations and spectrally calibrated vowels do not (the last two make it much worse). Black-box tuning of 26
+    planner settings gives a small gain at equal duration.
+  \item \textbf{Realism.} A simple WavLM classifier separates every engine setting from real speech perfectly. The
+    neural planner moves the score from about $-7$ to about $-2$ (Table~\ref{tab:e2e}), but every synthetic
+    condition is still on the synthetic side of the boundary.
+  \item \textbf{Stage B.} French only, one male voice, $f_0$ base fixed at 110\,Hz. Whisper-small is both the
+    content loss and one of the two judges; Whisper-base is the independent check, and a judge from another model
+    family is still missing. Training is fragile: a loss that rewards silence makes the planner switch the voice
+    off, a learning rate of $10^{-4}$ degrades intelligibility, and the renderer's backward pass can produce
+    non-finite gradients for degenerate postures (such updates are now skipped).
+  \item \textbf{Judges.} WER comes from one ASR family (Whisper small, with base as a second judge) on 20--40
+    sentences; differences of one or two points are within noise. Paired standard errors are given where available.
+\end{itemize}
+
+\subsection*{Provenance of the numbers}
+Numbers in Tables~\ref{tab:verify}, \ref{tab:inv}, \ref{tab:rec}, \ref{tab:base} (synthetic WER),
+\ref{tab:ablate} (blocks 2--4) and \ref{tab:ds} were recomputed from files in \path{data/} for this report (\path{ref.json},
+\path{eval_inversion.json}, \path{rec_methods*.json}, \path{tts_baseline/*_results.tsv},
+\path{tts_ablate/results2.json} to \path{results4.json}, the dataset shards). The others (correction-net training, encoder held-out
+error, the GPU benchmark, the WER floors, the first ablation block, the nasal sweep, the duration and probe results,
+the vowel calibration and the realism metrics) come from the console output of the corresponding runs, which is not
+stored in \path{data/}; the scripts listed in \S\ref{sec:repro} regenerate them.
